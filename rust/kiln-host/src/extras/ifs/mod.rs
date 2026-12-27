@@ -1007,6 +1007,9 @@ fn cmd_led(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
 // IFS.cmd_IFS_MAP_TOOL: TOOL= SLOT=, or RESET=1
 #[optimize(size)]
 fn cmd_map_tool(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
+    // A mapping command can be the first line of an SD print. Resolve the
+    // automatic map before applying it, not at the next status read.
+    h.ifs_catch_print_start(h.monotonic()).map_err(cerr)?;
     if gcmd.get_int("RESET", Some(Some(0)), Check::NONE)?.unwrap() != 0 {
         let s = ifs(h);
         s.tool_map = s.channels().collect();
@@ -1034,6 +1037,56 @@ fn cmd_map_tool(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     s.tool_map[tool] = slot;
     h.respond_info(&format!("IFS: T{tool} -> slot {slot}"), true);
     Ok(())
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+    use crate::printer::{LiveStart, StartConfig, StartError};
+
+    #[test]
+    fn explicit_map_survives_the_first_status_read_of_a_print() {
+        let dir = std::env::temp_dir().join(format!("kiln-ifs-explicit-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("printer.cfg");
+        let mut config = format!(
+            "[mcu]\nserial: /dev/null\n\n[printer]\nkinematics: cartesian\nmax_velocity: 100\nmax_accel: 1000\n\n[virtual_sdcard]\npath: {}\n\n[ifs]\nmode: mcu\nstatus_interval: 0\n",
+            dir.display()
+        );
+        for (axis, step, direction, enable, endstop) in [
+            ('x', "PA0", "PA1", "PA2", "PA3"),
+            ('y', "PA4", "PA5", "PA6", "PA7"),
+            ('z', "PA8", "PA9", "PA10", "PA11"),
+        ] {
+            config += &format!("\n[stepper_{axis}]\nstep_pin: {step}\ndir_pin: {direction}\nenable_pin: {enable}\nendstop_pin: {endstop}\nmicrosteps: 16\nrotation_distance: 40\nposition_endstop: 0\nposition_max: 200\n");
+        }
+        std::fs::write(&cfg, config).unwrap();
+        let mut h = Host::start(StartConfig {
+            config_file: cfg.to_string_lossy().into_owned(),
+            start_args: Default::default(),
+            input: None,
+            live: Some(LiveStart { allow_device: false }),
+            mcu_json: None,
+            klippy_args: Default::default(),
+            trace: false,
+        }).unwrap_or_else(|(error, _)| match error {
+            StartError::Host(msg) => panic!("{msg}"),
+            StartError::Klippy(error) => panic!("{}", error.msg),
+        });
+        let s = ifs(&mut h);
+        s.map_mode = "loaded".into();
+        s.last_status = vec![("silk_state".into(), 15)];
+        s.is_ready = true;
+        h.pstats.as_mut().unwrap().state = "printing";
+        let mut cmd = Host::create_gcode_command("IFS_MAP_TOOL", "IFS_MAP_TOOL TOOL=0 SLOT=3",
+                                                vec![("TOOL", "0".into()), ("SLOT", "3".into())]);
+        cmd_map_tool(&mut h, &mut cmd).unwrap();
+        let when = h.monotonic();
+        assert!(h.get_status("ifs", when).unwrap().is_ok());
+        assert_eq!(ifs(&mut h).tool_map[0], 3);
+        assert_eq!(ifs(&mut h).map_mode, "loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // IFS.cmd_IFS_MAP_MODE: fixed or loaded; ZMOD=1 (zMod-compat
