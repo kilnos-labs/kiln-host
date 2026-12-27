@@ -13,10 +13,10 @@ Either way, Kiln OS starts Python klippy instead whenever kiln-host can't
 run your config and plugins, or fails.
 
 This tree is exported from the bleeding-edge branch of Kiln OS at commit
-bdec2d0d. Kiln OS's v1.3 line builds its `/usr/bin/kiln-host` from
+e7ced9cc. Kiln OS's v1.3 line builds its `/usr/bin/kiln-host` from
 this source from v1.3.0-rc3 on: `rust/build.sh rust/kiln-host HOST_DIR`,
 without features, 6163876 bytes, sha256
-`55b8e2e893cf4dc679ed84907dff597e3de45fe774bb529f68520b01eea43c15`.
+`72ff7aa8a11fff4be5ab24cae904f332c9cdf589e72c252c62422061ada9f602`.
 
 ## What it is
 
@@ -57,7 +57,21 @@ written before each config read). This is checked against klippy in batch
 mode, on x86-64 and under qemu, with oracle cases on a Creator 5 config;
 it wasn't tested on its own on a printer.
 
-This update follows the changes for Kiln OS v1.3.1-rc4:
+This update follows the changes for Kiln OS v1.3.1-rc5, all in the IFS:
+
+- A spool changed while the printer was off: the loaded slot is no longer
+  kept as loaded when the toolhead turns out to be empty after the start.
+  With Flashforge's IFS firmware the new spool is then pre-fed, as after
+  any other spool change.
+- With Flashforge's IFS firmware, `printer.ifs.connected` turns false when
+  the IFS leaves three status polls in a row unanswered while the printer
+  is idle (its cable is out), and true again with the next answer.
+
+They are checked against klippy as below, but haven't run on a printer
+yet.
+
+The update before (bleeding-edge bdec2d0d) followed the changes for Kiln
+OS v1.3.1-rc4:
 
 - `BED_SOAK_CALIBRATE` cleans the nozzle at the purge box after homing,
   with the bed heater still off (Kiln OS PR #138 and kiln-host PR #1 by
@@ -73,8 +87,8 @@ This update follows the changes for Kiln OS v1.3.1-rc4:
 They are checked against klippy as below, but haven't run on a printer
 yet.
 
-The update before (bleeding-edge 751bc479) followed the changes for Kiln
-OS v1.3.1-rc2:
+Before it (bleeding-edge 751bc479) came the changes for Kiln OS
+v1.3.1-rc2:
 
 - `SAVE_CONFIG` and the setup wizard's last step wait for the queued
   moves before they read and write files (Klipper's own part and Kiln's).
@@ -93,7 +107,7 @@ OS v1.3.1-rc2:
   github.com/djvalic, and the plugin list comes from
   kilnos-labs/kiln-catalog.
 
-Before it (bleeding-edge 977eab87) came Kiln OS v1.3.0 and
+And before that (bleeding-edge 977eab87) came Kiln OS v1.3.0 and
 the changes for v1.3.1-rc1:
 
 - Klipper v0.14.0-17 as the reference: its chelper C, the webhooks
@@ -147,10 +161,10 @@ Measured by the tests (details in [docs/TESTING.md](docs/TESTING.md)):
   on x86-64 and within 3 ulp on MIPS, where the printer's math library
   rounds a few functions differently.
 - 461 config cases give the same results as klippy.
-- 431 Rust tests pass (`cargo test --workspace` with the test-harness
+- 432 Rust tests pass (`cargo test --workspace` with the test-harness
   features).
-- 196 live replay scenarios match klippy's traces.
-- 2191 of 2191 items of Kiln OS's own Python are covered (tested or
+- 210 live replay scenarios match klippy's traces.
+- 2229 of 2229 items of Kiln OS's own Python are covered (tested or
   justified).
 - The oracle checks also run on the MIPS build under qemu.
 

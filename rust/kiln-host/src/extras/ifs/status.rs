@@ -107,7 +107,7 @@ pub fn get_status(h: &mut Host, eventtime: f64) -> Result<PyVal, String> {
     ]);
     let opt_s = |v: &Option<String>| v.as_ref().map_or(PyVal::None, |x| PyVal::str(x));
     Ok(PyVal::dict(vec![
-        ("connected", PyVal::Bool(s.is_mcu_mode || s.connected)),
+        ("connected", PyVal::Bool(s.is_mcu_mode || (s.connected && s.missed_polls < super::model::MISSED_POLLS))),
         ("mode", PyVal::str(if s.is_mcu_mode { "mcu" } else { "serial" })),
         ("version", opt_s(&s.version)),
         ("busy", PyVal::Bool(s.busy)),

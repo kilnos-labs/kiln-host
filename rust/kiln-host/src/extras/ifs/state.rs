@@ -256,6 +256,13 @@ pub struct Ifs {
     pub adopt_pending: bool,
     /// (slot, since when) its filament is seen gone (_check_loaded_gone)
     pub gone_since: Option<(i64, f64)>,
+    /// idle status polls in a row that failed (_poll_missed)
+    pub missed_polls: i64,
+    /// MCU mode: the slot recorded as loaded at klippy:ready, until the
+    /// toolhead sensor sees filament or a slot is recorded (0: none)
+    pub start_slot: i64,
+    /// wait for the toolhead sensor's first report until then (_await_head)
+    pub head_due: f64,
     /// ((path, size, mtime_ns), (types, colours, used))
     pub file_filaments_cache: Option<((String, u64, i128), super::file_scan::Filaments)>,
     pub file_filaments_warned: Option<String>,
@@ -356,6 +363,9 @@ impl Ifs {
             print_state: None,
             adopt_pending: false,
             gone_since: None,
+            missed_polls: 0,
+            start_slot: 0,
+            head_due: 0.,
             file_filaments_cache: None,
             file_filaments_warned: None,
             file_first_tool: -1,
@@ -739,6 +749,7 @@ impl Host {
     // a guess or a user's word saved before the channel, Kiln's own after
     #[optimize(size)]
     pub fn ifs_set_channel(&mut self, chan: i64, source: &str) -> CResult {
+        ifs(self).start_slot = 0;
         let source = if chan != 0 { source } else { "" };
         let keep = SAVED_SOURCES.contains(&source).then(|| source.to_string());
         let s = ifs(self);

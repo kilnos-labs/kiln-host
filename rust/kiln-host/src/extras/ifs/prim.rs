@@ -129,7 +129,7 @@ pub fn track(h: &mut Host, phase: Option<&str>, activity: Option<&str>, chan: Op
 /// The head_sensor's MCU_adc: qa.adc.get(self.head_sensor); None when
 /// query_adc has no such name
 #[optimize(size)]
-fn head_adc(h: &mut Host, name: &str) -> Option<Result<std::rc::Rc<crate::mcu_pins::McuAdc>, IfsError>> {
+pub fn head_adc(h: &mut Host, name: &str) -> Option<Result<std::rc::Rc<crate::mcu_pins::McuAdc>, IfsError>> {
     if !super::super::query_adc::adc_names(h).iter().any(|n| n == name) {
         return None;
     }

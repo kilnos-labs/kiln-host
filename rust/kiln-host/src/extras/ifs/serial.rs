@@ -379,6 +379,11 @@ pub fn request(h: &mut Host, cmd: &str) -> Result<String, IfsError> {
             if log::enabled(log::DEBUG) {
                 log::debug(&format!("ifs: <- {reply}"));
             }
+            let s = ifs(h);
+            if s.missed_polls >= model::MISSED_POLLS {
+                log::info(&format!("ifs: {} answers again", s.cfg.serial_port));
+            }
+            s.missed_polls = 0;
             return Ok(reply);
         }
         if h.monotonic() >= end {

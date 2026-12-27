@@ -71,9 +71,15 @@ pub const PRIME_AT_PRINT_MARGIN: f64 = 5.;
 pub const RECONNECT_INTERVAL: f64 = 10.;
 pub const MCU_FEED_STEP_TIME: f64 = 0.5;
 pub const RUNOUT_SETTLE_TIME: f64 = 2.;
+/// ifs.MISSED_POLLS: so many idle status polls in a row without an answer:
+/// not connected until the next answer
+pub const MISSED_POLLS: i64 = 3;
 /// ifs.LOADED_GONE_TIME: the loaded slot's IFS sensor and the toolhead
 /// sensor both read empty this long while idle: nothing is loaded any more
 pub const LOADED_GONE_TIME: f64 = 12.;
+/// ifs.HEAD_REPORT_TIME: after klippy:ready, new filament in the loaded
+/// slot waits this long for the toolhead sensor's first report
+pub const HEAD_REPORT_TIME: f64 = 10.;
 /// ifs.PURGE_OUT_MARGIN: how much more than the slot's tube (its tuned
 /// load distance, else load_length) _purge_out may push out
 pub const PURGE_OUT_MARGIN: f64 = 100.;

@@ -462,6 +462,20 @@ fn presence_event(h: &mut Host, eventtime: f64) -> f64 {
     eventtime + ifs(h).cfg.presence_interval
 }
 
+// IFS._poll_missed: a status poll failed; counted only while the printer is
+// idle (in a print, a pause or a command a late answer is normal)
+#[optimize(size)]
+fn poll_missed(h: &mut Host) {
+    if h.ifs_print_holds_printer() || h.gcode_mutex.test() {
+        return;
+    }
+    let s = ifs(h);
+    s.missed_polls += 1;
+    if s.missed_polls == model::MISSED_POLLS {
+        log::warning(&format!("ifs: no answer on {}: not connected", s.cfg.serial_port));
+    }
+}
+
 // IFS._status_event: the status poll (F13 and F21, or MCU mode's
 // sensors), the startup adopt, pre-feeds of new spools, auto-refill
 #[optimize(size)]
@@ -482,6 +496,7 @@ fn status_event(h: &mut Host, eventtime: f64) -> f64 {
             Err(e) => {
                 log::info(&format!("ifs: status poll failed: {}", e.msg));
                 ifs(h).gone_since = None;
+                poll_missed(h);
                 false
             }
             Ok(a) => a,
@@ -573,11 +588,14 @@ use self::refill::{check_loaded_gone, check_refill, prefeed_inserted};
 #[optimize(size)]
 fn handle_ready(h: &mut Host) {
     // Sensors settle before ready: what they saw until now doesn't count
+    let head_due = h.monotonic() + model::HEAD_REPORT_TIME;
     let s = ifs(h);
     s.mcu_present = None;
     s.mcu_inserted = 0;
     s.adopt_pending = true;
     s.gone_since = None;
+    s.head_due = head_due;
+    s.start_slot = if s.is_mcu_mode { s.channel } else { 0 };
     // A zMod-compat print that did not end in a state we saw: its map
     // mode goes back (from a callback: SAVE_VARIABLE waits for its write)
     if ifs(h).zmod_prev.is_some() && !h.ifs_in_print() {
