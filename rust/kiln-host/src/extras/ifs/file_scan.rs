@@ -16,9 +16,10 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 
+use super::matching::{color_oklab, minimum_assignment};
 use super::no_flush::Slicer;
-use super::model::{self, FILAMENT_SCAN_BYTES, FIRST_TOOL_SCAN_BYTES, PRINT_END_STATES};
-use super::state::{color_distance, ifs};
+use super::model::{self, FILAMENT_SCAN_BYTES, FIRST_TOOL_SCAN_BYTES, PRINT_END_STATES, Material};
+use super::state::ifs;
 use crate::gcode::CResult;
 use crate::printer::Host;
 use crate::pyval::PyVal;
@@ -246,6 +247,70 @@ pub fn cmd_file_first_tool(h: &mut Host, _gcmd: &mut kiln_motion::gcode::GCodeCo
     Ok(())
 }
 
+fn slot_costs(mtype: Option<&str>, color: Option<&str>, present: &[i64], materials: &[Material]) -> Vec<f64> {
+    let lab = color.and_then(model::parse_color).map(color_oklab);
+    let same = present.iter().any(|&c| mtype.is_some() && materials[(c - 1) as usize].mtype.as_deref() == mtype);
+    present.iter().map(|&c| {
+        let material = &materials[(c - 1) as usize];
+        if same && material.mtype.as_deref() != mtype {
+            return f64::INFINITY;
+        }
+        match (lab, material.color.as_deref().and_then(model::parse_color).map(color_oklab)) {
+            (Some(a), Some(b)) => a.into_iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt(),
+            _ => 2., // unknown: worse than any known sRGB pair
+        }
+    }).collect()
+}
+
+/// Jointly match used physical tools. Identical known material/colour may
+/// share; unused tools and virtual mixture entries do not reserve slots.
+/// If distinct compatible slots are unavailable, retain individual matches
+/// and report that fallback instead of forcing another material.
+fn loaded_map(types: &[String], colours: &[String], used: &[String], loaded: &[i64], materials: &[Material], count: usize) -> (Vec<i64>, bool) {
+    let mut new: Vec<i64> = (0..count).map(|t| loaded[t % loaded.len()]).collect();
+    let mut requests = vec![None; count];
+    for t in 0..count {
+        if t >= colours.len() && t >= types.len() {
+            continue;
+        }
+        let mtype = types.get(t).and_then(|x| model::parse_material(x).ok().flatten());
+        let color = colours.get(t).map(String::as_str);
+        let costs = slot_costs(mtype.as_deref(), color, loaded, materials);
+        let column = (0..loaded.len()).min_by(|&a, &b| costs[a].total_cmp(&costs[b])).unwrap();
+        new[t] = loaded[column];
+        requests[t] = Some((mtype, color));
+    }
+    let mut groups: Vec<Vec<usize>> = vec![];
+    for t in used_tools(used, 0..count) {
+        let Some((mtype, color)) = &requests[t] else { continue };
+        let rgb = color.and_then(model::parse_color);
+        let same = if mtype.is_some() && rgb.is_some() {
+            groups.iter().position(|tools| {
+                let (other_type, other_color) = requests[tools[0]].as_ref().unwrap();
+                other_type == mtype && other_color.and_then(model::parse_color) == rgb
+            })
+        } else {
+            None
+        };
+        if let Some(i) = same {
+            groups[i].push(t);
+        } else {
+            groups.push(vec![t]);
+        }
+    }
+    let costs: Vec<Vec<f64>> = groups.iter().map(|tools| {
+        let (mtype, color) = requests[tools[0]].as_ref().unwrap();
+        slot_costs(mtype.as_deref(), *color, loaded, materials)
+    }).collect();
+    let Some(assignment) = minimum_assignment(&costs) else { return (new, true) };
+    for (tools, column) in groups.iter().zip(assignment) {
+        for &t in tools {
+            new[t] = loaded[column];
+        }
+    }
+    (new, false)
+}
+
 /// The file printing now: (klippy's path, where kiln-host reads it)
 #[optimize(size)]
 fn sd_file_path(h: &Host) -> Option<(String, std::path::PathBuf)> {
@@ -348,54 +413,25 @@ impl Host {
         }
     }
 
-    // IFS._match_slot: the loaded slot for one tool's filament: the same
-    // material and the nearest colour, else the nearest colour of any
+    // IFS._match_slot: prefer its material, then nearest perceptual colour.
     #[optimize(size)]
     pub fn ifs_match_slot(&mut self, mtype: Option<&str>, color: Option<&str>, present: &[i64]) -> Option<i64> {
-        let s = ifs(self);
-        let rgb = color.and_then(model::parse_color);
-        let distance = |chan: i64| {
-            let orgb = s.materials[(chan - 1) as usize].color.as_deref().and_then(model::parse_color);
-            match (rgb, orgb) {
-                (Some(a), Some(b)) => color_distance(a, b),
-                // unknown colour: no preference
-                _ => 441.,
-            }
-        };
-        let same: Vec<i64> =
-            present.iter().copied().filter(|&c| mtype.is_some_and(|t| !t.is_empty()) && s.materials[(c - 1) as usize].mtype.as_deref() == mtype).collect();
-        let pool = if same.is_empty() { present.to_vec() } else { same };
-        // min(pool, key=distance): the first of the smallest
-        let mut best: Option<(i64, f64)> = None;
-        for c in pool {
-            let d = distance(c);
-            if best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((c, d));
-            }
-        }
-        best.map(|(c, _)| c)
+        let costs = slot_costs(mtype, color, present, &ifs(self).materials);
+        (0..present.len()).min_by(|&a, &b| costs[a].total_cmp(&costs[b])).map(|i| present[i])
     }
 
-    // IFS._map_loaded: loaded-slot mode: each tool the loaded slot that
-    // matches its filament in the file, else the (t mod n)th loaded slot;
-    // returns the loaded slots (none: the map stays)
+    // IFS._map_loaded: jointly assign used tools; none loaded leaves the map.
     #[optimize(size)]
     pub fn ifs_map_loaded(&mut self) -> Vec<i64> {
         let loaded = ifs(self).present();
         if loaded.is_empty() {
             return loaded;
         }
-        let (types, colours, _, _) = self.ifs_file_filaments();
-        let mut new = vec![0i64; ifs(self).count as usize];
-        for t in ifs(self).tools() {
-            let fallback = loaded[t % loaded.len()];
-            if t >= colours.len() && t >= types.len() {
-                new[t] = fallback;
-                continue;
-            }
-            let mtype = types.get(t).and_then(|x| model::parse_material(x).ok().flatten());
-            let color = colours.get(t).map(String::as_str);
-            new[t] = self.ifs_match_slot(mtype.as_deref(), color, &loaded).unwrap_or(fallback);
+        let (types, colours, used, _) = self.ifs_file_filaments();
+        let s = ifs(self);
+        let (new, shared) = loaded_map(&types, &colours, &used, &loaded, &s.materials, s.count as usize);
+        if shared {
+            self.respond_info("IFS: automatic mapping cannot give each used filament a distinct compatible loaded slot; some tools share filament. Check the tool map before printing", true);
         }
         ifs(self).tool_map = new;
         loaded
@@ -687,6 +723,58 @@ mod tests {
         assert_eq!(file("ft-b", [fill(B - 3), b"T4\n".to_vec()].concat()).as_deref(), Some("4"));
         assert_eq!(file("ft-c", [fill(B - 1), b"T4\n".to_vec()].concat()), None);
         assert_eq!(file("ft-d", b"G28\nT1".to_vec()).as_deref(), Some("1"));
+    }
+
+    fn fixture_map(case: &serde_json::Value) -> (Vec<i64>, bool) {
+        let texts = |key: &str| -> Vec<String> {
+            case.get(key).and_then(|v| v.as_array()).map(|a| {
+                a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()
+            }).unwrap_or_default()
+        };
+        let materials: Vec<Material> = texts("slot_types").into_iter().zip(texts("slot_colours")).map(|(mtype, color)| Material {
+            mtype: Some(mtype), color: Some(color), ..Material::default()
+        }).collect();
+        let loaded: Vec<i64> = case.get("loaded").map(|a| {
+            a.as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect()
+        }).unwrap_or_else(|| (1..=materials.len() as i64).collect());
+        loaded_map(&texts("types"), &texts("colours"), &texts("used"), &loaded, &materials, materials.len())
+    }
+
+    #[test]
+    fn shared_python_rust_matching_fixtures() {
+        // Byte-identical to kiln-os/tools/fixtures/ifs-matching.json.
+        let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/ifs-matching.json"))).unwrap();
+        for case in cases.as_array().unwrap() {
+            let (map, shared) = fixture_map(case);
+            for (t, expected) in case["expected"].as_array().unwrap().iter().enumerate() {
+                if let Some(slot) = expected.as_i64() {
+                    assert_eq!(map[t], slot, "{} T{t}", case["name"]);
+                }
+            }
+            assert_eq!(shared, case["shared"].as_bool().unwrap_or(false), "{}", case["name"]);
+        }
+    }
+
+    #[test]
+    fn virtual_mixtures_do_not_consume_ifs_slots() {
+        let mut types = v(&["PLA", "PLA", "PLA", "PLA"]);
+        let mut colours = v(&["#FF80FF", "#FFFF00", "#89DCF8", "#FFFFFF"]);
+        types.extend(vec!["PLA".into(); 22]);
+        colours.extend(vec!["#FFFFFF".into(); 22]);
+        let materials: Vec<Material> = v(&["#FF00F7", "#FFEB3B", "#00C8FF", "#FFFFFF"]).into_iter().map(|color| Material {
+            mtype: Some("PLA".into()), color: Some(color), ..Material::default()
+        }).collect();
+        assert_eq!(loaded_map(&types, &colours, &vec!["1".into(); 26], &[1, 2, 3, 4], &materials, 4), (vec![1, 2, 3, 4], false));
+    }
+
+    #[test]
+    fn sixteen_physical_slots_match_exact_colours() {
+        let colours: Vec<String> = (0..16).map(|i| format!("#{:02X}{:02X}{:02X}", i * 16, 255 - i * 16, i * 13)).collect();
+        let materials: Vec<Material> = colours.iter().map(|color| Material {
+            mtype: Some("PLA".into()), color: Some(color.clone()), ..Material::default()
+        }).collect();
+        let reversed: Vec<String> = colours.into_iter().rev().collect();
+        assert_eq!(loaded_map(&vec!["PLA".into(); 16], &reversed, &[], &(1..=16).collect::<Vec<i64>>(), &materials, 16), ((1..=16).rev().collect(), false));
     }
 
     #[test]

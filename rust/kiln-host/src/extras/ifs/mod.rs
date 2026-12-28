@@ -29,6 +29,7 @@
 pub mod file_scan;
 pub mod find;
 pub mod mcu;
+mod matching;
 pub mod model;
 mod no_flush;
 pub mod ops;
@@ -1038,9 +1039,8 @@ mod mapping_tests {
     use super::*;
     use crate::printer::{LiveStart, StartConfig, StartError};
 
-    #[test] #[optimize(size)]
-    fn explicit_map_survives_the_first_status_read_of_a_print() {
-        let dir = std::env::temp_dir().join(format!("kiln-ifs-explicit-map-{}", std::process::id()));
+    fn test_host(name: &str) -> (Host, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kiln-ifs-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("printer.cfg");
         let mut config = format!(
@@ -1055,7 +1055,7 @@ mod mapping_tests {
             config += &format!("\n[stepper_{axis}]\nstep_pin: {step}\ndir_pin: {direction}\nenable_pin: {enable}\nendstop_pin: {endstop}\nmicrosteps: 16\nrotation_distance: 40\nposition_endstop: 0\nposition_max: 200\n");
         }
         std::fs::write(&cfg, config).unwrap();
-        let mut h = Host::start(StartConfig {
+        let h = Host::start(StartConfig {
             config_file: cfg.to_string_lossy().into_owned(),
             start_args: Default::default(),
             input: None,
@@ -1067,6 +1067,12 @@ mod mapping_tests {
             StartError::Host(msg) => panic!("{msg}"),
             StartError::Klippy(error) => panic!("{}", error.msg),
         });
+        (h, dir)
+    }
+
+    #[test]
+    fn explicit_map_survives_the_first_status_read_of_a_print() {
+        let (mut h, dir) = test_host("explicit-map");
         let s = ifs(&mut h);
         s.map_mode = "loaded".into();
         s.last_status = vec![("silk_state".into(), 15)];
@@ -1079,6 +1085,46 @@ mod mapping_tests {
         assert!(h.get_status("ifs", when).unwrap().is_ok());
         assert_eq!(ifs(&mut h).tool_map[0], 3);
         assert_eq!(ifs(&mut h).map_mode, "loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn automatic_map_reads_sd_metadata_and_allows_explicit_override() {
+        let (mut h, dir) = test_host("automatic-map");
+        std::fs::write(dir.join("palette.gcode"),
+            "; filament_type = PLA;PLA;PLA;PLA\n; filament_colour = #FF80FF;#FFFF00;#89DCF8;#FFFFFF\n; filament used [mm] = 1, 1, 1, 1\n").unwrap();
+        let path = dir.join("palette.gcode");
+        // The SD executor needs a running reactor. Install its already-open
+        // file here; metadata reading and print-start/status handling are real.
+        h.vsd.as_mut().unwrap().current_file = Some(crate::extras::virtual_sdcard::SdFile::for_test(
+            path.to_string_lossy().into_owned(), std::fs::read(&path).unwrap()));
+        let s = ifs(&mut h);
+        s.map_mode = "loaded".into();
+        s.last_status = vec![("silk_state".into(), 15)];
+        s.is_ready = true;
+        for (material, color) in s.materials.iter_mut().zip(["#FF00F7", "#FFEB3B", "#00C8FF", "#FFFFFF"]) {
+            material.mtype = Some("PLA".into());
+            material.color = Some(color.into());
+        }
+        h.pstats.as_mut().unwrap().state = "printing";
+        let when = h.monotonic();
+        assert!(h.get_status("ifs", when).unwrap().is_ok());
+        assert_eq!(ifs(&mut h).tool_map, vec![1, 2, 3, 4]);
+        let mut cmd = Host::create_gcode_command("IFS_MAP_TOOL", "IFS_MAP_TOOL TOOL=0 SLOT=3",
+                                                vec![("TOOL", "0".into()), ("SLOT", "3".into())]);
+        cmd_map_tool(&mut h, &mut cmd).unwrap();
+        assert!(h.get_status("ifs", when).unwrap().is_ok());
+        assert_eq!(ifs(&mut h).tool_map, vec![3, 2, 3, 4]);
+        assert_eq!(ifs(&mut h).map_mode, "loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_loaded_slots_does_not_change_the_map() {
+        let (mut h, dir) = test_host("empty-map");
+        ifs(&mut h).tool_map = vec![4, 3, 2, 1];
+        assert!(h.ifs_map_loaded().is_empty());
+        assert_eq!(ifs(&mut h).tool_map, vec![4, 3, 2, 1]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -72,6 +72,13 @@ pub struct SdFile {
     pending_cr: bool,
 }
 
+#[cfg(test)]
+impl SdFile {
+    pub(crate) fn for_test(name: String, data: Vec<u8>) -> Self {
+        Self { name, data, raw_pos: 0, decoded: Vec::new(), carry: Vec::new() }
+    }
+}
+
 /// `class PrintStats`
 pub struct PrintStats {
     pub filename: String,
