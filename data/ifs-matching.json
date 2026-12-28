@@ -1,5 +1,31 @@
 [
   {
+    "name": "white_and_light_gray_share_white_not_blue",
+    "slot_types": ["PLA", "PLA"],
+    "slot_colours": ["#FFFFFF", "#0000FF"],
+    "types": ["PLA", "PLA"],
+    "colours": ["#FFFFFF", "#F5F5F5"],
+    "expected": [1, 1],
+    "shared": true
+  },
+  {
+    "name": "red_and_dark_red_share_red_not_green",
+    "slot_types": ["PLA", "PLA"],
+    "slot_colours": ["#FF0000", "#00FF00"],
+    "types": ["PLA", "PLA"],
+    "colours": ["#FF0000", "#8B0000"],
+    "expected": [1, 1],
+    "shared": true
+  },
+  {
+    "name": "nearby_alternatives_can_use_distinct_slots",
+    "slot_types": ["PLA", "PLA"],
+    "slot_colours": ["#F0F0F0", "#F8F8F8"],
+    "types": ["PLA", "PLA"],
+    "colours": ["#F5F5F5", "#F6F6F6"],
+    "expected": [1, 2]
+  },
+  {
     "name": "unused_exact_colour_does_not_take_active_slot",
     "slot_types": ["PLA", "PLA"],
     "slot_colours": ["#FF00FF", "#FFFFFF"],
@@ -9,12 +35,13 @@
     "expected": [1, 1]
   },
   {
-    "name": "unknown_material_leaves_compatible_slot_for_known_tool",
+    "name": "unknown_material_still_prefers_its_nearest_colour",
     "slot_types": ["PLA", "PETG"],
     "slot_colours": ["#FFFFFF", "#000000"],
     "types": ["?", "PETG"],
     "colours": ["#000000", "#000000"],
-    "expected": [1, 2]
+    "expected": [2, 2],
+    "shared": true
   },
   {
     "name": "reported_pale_palette",
@@ -83,7 +110,7 @@
     ]
   },
   {
-    "name": "joint_assignment_not_greedy",
+    "name": "far_alternative_does_not_force_distinct_slots",
     "slot_types": [
       "PLA",
       "PLA"
@@ -101,9 +128,10 @@
       "#FFFFFF"
     ],
     "expected": [
-      1,
+      2,
       2
-    ]
+    ],
+    "shared": true
   },
   {
     "name": "material_precedes_colour",
@@ -391,7 +419,7 @@
     ]
   },
   {
-    "name": "unknown_slot_colour_is_last_resort",
+    "name": "unknown_slot_is_not_used_just_to_force_uniqueness",
     "slot_types": [
       "PLA",
       "PLA"
@@ -410,8 +438,9 @@
     ],
     "expected": [
       2,
-      1
-    ]
+      2
+    ],
+    "shared": true
   },
   {
     "name": "unknown_requested_material_keeps_fallback_policy",

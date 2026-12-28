@@ -74,8 +74,18 @@ pub struct SdFile {
 
 #[cfg(test)]
 impl SdFile {
-    pub(crate) fn for_test(name: String, data: Vec<u8>) -> Self {
-        Self { name, data, raw_pos: 0, decoded: Vec::new(), carry: Vec::new() }
+    pub(crate) fn for_test(name: String) -> Self {
+        let (file, _) = open_file(std::path::Path::new(&name)).unwrap();
+        Self {
+            name,
+            file: Arc::new(file),
+            raw_pos: 0,
+            seeks: 0,
+            buf: Vec::new(),
+            decoded: Vec::new(),
+            carry: Vec::new(),
+            pending_cr: false,
+        }
     }
 }
 

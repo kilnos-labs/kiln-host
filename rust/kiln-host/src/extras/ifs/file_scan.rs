@@ -16,7 +16,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 
-use super::matching::{color_oklab, minimum_assignment};
+use super::matching::{bounded_assignment, color_oklab};
 use super::no_flush::Slicer;
 use super::model::{self, FILAMENT_SCAN_BYTES, FIRST_TOOL_SCAN_BYTES, PRINT_END_STATES, Material};
 use super::state::ifs;
@@ -262,10 +262,10 @@ fn slot_costs(mtype: Option<&str>, color: Option<&str>, present: &[i64], materia
     }).collect()
 }
 
-/// Jointly match used physical tools. Identical known material/colour may
-/// share; unused tools and virtual mixture entries do not reserve slots.
-/// If distinct compatible slots are unavailable, retain individual matches
-/// and report that fallback instead of forcing another material.
+/// Prefer distinct slots for used physical tools only if every alternative
+/// stays close to that tool's nearest perceptual match. Otherwise allow
+/// sharing; the existing print-start warning reports different filaments
+/// mapped to one slot. Unused/virtual tools do not reserve slots.
 fn loaded_map(types: &[String], colours: &[String], used: &[String], loaded: &[i64], materials: &[Material], count: usize) -> (Vec<i64>, bool) {
     let mut new: Vec<i64> = (0..count).map(|t| loaded[t % loaded.len()]).collect();
     let mut requests = vec![None; count];
@@ -302,7 +302,7 @@ fn loaded_map(types: &[String], colours: &[String], used: &[String], loaded: &[i
         let (mtype, color) = requests[tools[0]].as_ref().unwrap();
         slot_costs(mtype.as_deref(), *color, loaded, materials)
     }).collect();
-    let Some(assignment) = minimum_assignment(&costs) else { return (new, true) };
+    let Some(assignment) = bounded_assignment(&costs) else { return (new, true) };
     for (tools, column) in groups.iter().zip(assignment) {
         for &t in tools {
             new[t] = loaded[column];
@@ -420,7 +420,7 @@ impl Host {
         (0..present.len()).min_by(|&a, &b| costs[a].total_cmp(&costs[b])).map(|i| present[i])
     }
 
-    // IFS._map_loaded: jointly assign used tools; none loaded leaves the map.
+    // IFS._map_loaded: prefer nearby distinct matches; allow closer sharing.
     #[optimize(size)]
     pub fn ifs_map_loaded(&mut self) -> Vec<i64> {
         let loaded = ifs(self).present();
@@ -429,10 +429,7 @@ impl Host {
         }
         let (types, colours, used, _) = self.ifs_file_filaments();
         let s = ifs(self);
-        let (new, shared) = loaded_map(&types, &colours, &used, &loaded, &s.materials, s.count as usize);
-        if shared {
-            self.respond_info("IFS: automatic mapping cannot give each used filament a distinct compatible loaded slot; some tools share filament. Check the tool map before printing", true);
-        }
+        let (new, _) = loaded_map(&types, &colours, &used, &loaded, &s.materials, s.count as usize);
         ifs(self).tool_map = new;
         loaded
     }
@@ -741,8 +738,26 @@ mod tests {
     }
 
     #[test]
+    fn perceptual_gray_does_not_use_blue_for_uniqueness() {
+        let case = serde_json::json!({
+            "slot_types": ["PLA", "PLA"], "slot_colours": ["#FFFFFF", "#0000FF"],
+            "types": ["PLA", "PLA"], "colours": ["#FFFFFF", "#F5F5F5"]
+        });
+        assert_eq!(fixture_map(&case), (vec![1, 1], true));
+    }
+
+    #[test]
+    fn perceptual_dark_red_does_not_use_green_for_uniqueness() {
+        let case = serde_json::json!({
+            "slot_types": ["PLA", "PLA"], "slot_colours": ["#FF0000", "#00FF00"],
+            "types": ["PLA", "PLA"], "colours": ["#FF0000", "#8B0000"]
+        });
+        assert_eq!(fixture_map(&case), (vec![1, 1], true));
+    }
+
+    #[test]
     fn shared_python_rust_matching_fixtures() {
-        // Byte-identical to kiln-os/tools/fixtures/ifs-matching.json.
+        // Fixture schema can also be used by the Python port.
         let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/ifs-matching.json"))).unwrap();
         for case in cases.as_array().unwrap() {
             let (map, shared) = fixture_map(case);

@@ -1097,7 +1097,7 @@ mod mapping_tests {
         // The SD executor needs a running reactor. Install its already-open
         // file here; metadata reading and print-start/status handling are real.
         h.vsd.as_mut().unwrap().current_file = Some(crate::extras::virtual_sdcard::SdFile::for_test(
-            path.to_string_lossy().into_owned(), std::fs::read(&path).unwrap()));
+            path.to_string_lossy().into_owned()));
         let s = ifs(&mut h);
         s.map_mode = "loaded".into();
         s.last_status = vec![("silk_state".into(), 15)];
@@ -1115,6 +1115,35 @@ mod mapping_tests {
         cmd_map_tool(&mut h, &mut cmd).unwrap();
         assert!(h.get_status("ifs", when).unwrap().is_ok());
         assert_eq!(ifs(&mut h).tool_map, vec![3, 2, 3, 4]);
+        assert_eq!(ifs(&mut h).map_mode, "loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_near_white_map_still_allows_explicit_override() {
+        let (mut h, dir) = test_host("near-white-map");
+        let path = dir.join("white-gray.gcode");
+        let data = b"; filament_type = PLA;PLA\n; filament_colour = #FFFFFF;#F5F5F5\n; filament used [mm] = 1, 1, 0, 0\n";
+        std::fs::write(&path, data).unwrap();
+        h.vsd.as_mut().unwrap().current_file = Some(crate::extras::virtual_sdcard::SdFile::for_test(
+            path.to_string_lossy().into_owned()));
+        let s = ifs(&mut h);
+        s.map_mode = "loaded".into();
+        s.last_status = vec![("silk_state".into(), 3)];
+        s.is_ready = true;
+        for (material, color) in s.materials.iter_mut().zip(["#FFFFFF", "#0000FF"]) {
+            material.mtype = Some("PLA".into());
+            material.color = Some(color.into());
+        }
+        h.pstats.as_mut().unwrap().state = "printing";
+        let when = h.monotonic();
+        assert!(h.get_status("ifs", when).unwrap().is_ok());
+        assert_eq!(ifs(&mut h).tool_map, vec![1, 1, 1, 2]);
+        let mut cmd = Host::create_gcode_command("IFS_MAP_TOOL", "IFS_MAP_TOOL TOOL=0 SLOT=2",
+                                                vec![("TOOL", "0".into()), ("SLOT", "2".into())]);
+        cmd_map_tool(&mut h, &mut cmd).unwrap();
+        assert!(h.get_status("ifs", when).unwrap().is_ok());
+        assert_eq!(ifs(&mut h).tool_map, vec![2, 1, 1, 2]);
         assert_eq!(ifs(&mut h).map_mode, "loaded");
         let _ = std::fs::remove_dir_all(&dir);
     }

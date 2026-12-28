@@ -1,6 +1,12 @@
 //! Perceptual colour costs and bounded joint assignment for loaded-slot
 //! mapping. Auto-refill deliberately keeps its existing matching policy.
 
+// Extra error allowed over each tool's nearest eligible slot. 0.02 is the
+// deltaEOK JND scale used in CSS Color 4; this is an assignment budget, not
+// a claim about measured filament colours or invisible printed differences.
+// https://www.w3.org/TR/css-color-4/#binsearch
+const MAX_EXTRA_DISTANCE: f64 = 0.02;
+
 pub(super) fn color_oklab(rgb: (i64, i64, i64)) -> [f64; 3] {
     // Public-domain matrices: https://bottosson.github.io/posts/oklab/
     let linear = |x: i64| {
@@ -18,10 +24,22 @@ pub(super) fn color_oklab(rgb: (i64, i64, i64)) -> [f64; 3] {
     ]
 }
 
+/// Prefer distinct slots only when every tool stays close to its own best
+/// match. None means keep the nearest individual matches, including sharing.
+pub(super) fn bounded_assignment(costs: &[Vec<f64>]) -> Option<Vec<usize>> {
+    let bounded: Vec<Vec<f64>> = costs.iter().map(|row| {
+        let nearest = row.iter().copied().fold(f64::INFINITY, f64::min);
+        row.iter().map(|&cost| {
+            if cost <= nearest + MAX_EXTRA_DISTANCE { cost } else { f64::INFINITY }
+        }).collect()
+    }).collect();
+    minimum_assignment(&bounded)
+}
+
 /// Minimum-cost distinct column per row, or None if impossible.
 /// Rectangular Hungarian algorithm, O(rows^2 * columns), at most 16 tools.
 /// Infinite cost forbids a material mismatch; ascending columns break ties.
-pub(super) fn minimum_assignment(costs: &[Vec<f64>]) -> Option<Vec<usize>> {
+fn minimum_assignment(costs: &[Vec<f64>]) -> Option<Vec<usize>> {
     let n = costs.len();
     if n == 0 {
         return Some(vec![]);
@@ -143,5 +161,22 @@ mod tests {
     #[test]
     fn assignment_ties_are_deterministic() {
         assert_eq!(minimum_assignment(&vec![vec![0.; 16]; 16]), Some((0..16).collect()));
+    }
+
+    #[test]
+    fn joint_assignment_only_uses_nearby_alternatives() {
+        assert_eq!(bounded_assignment(&[]), Some(vec![]));
+        assert_eq!(bounded_assignment(&[vec![]]), None);
+        assert_eq!(bounded_assignment(&[vec![0., 0.01], vec![0., 0.01]]), Some(vec![0, 1]));
+        assert_eq!(bounded_assignment(&[vec![0., 0.6], vec![0.03, 0.61]]), None);
+        assert_eq!(bounded_assignment(&[vec![0., f64::INFINITY], vec![f64::INFINITY, 0.]]), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn extra_distance_budget_is_inclusive() {
+        assert_eq!(bounded_assignment(&[vec![0., MAX_EXTRA_DISTANCE], vec![0., MAX_EXTRA_DISTANCE]]), Some(vec![0, 1]));
+        let outside = MAX_EXTRA_DISTANCE + 1e-6;
+        assert_eq!(bounded_assignment(&[vec![0., outside], vec![0., outside]]), None);
+        assert_eq!(bounded_assignment(&[vec![0.5, 0.51], vec![0.5, 0.51]]), Some(vec![0, 1]));
     }
 }
