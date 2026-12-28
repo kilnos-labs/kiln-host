@@ -316,7 +316,8 @@ fn cmd_find_head_slot(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     if h.ifs_print_holds_printer() {
         return Err(cerr("IFS_FIND_HEAD_SLOT: not during a print"));
     }
-    if slot != 0 && ifs(h).tube_blocked {
+    super::strand::settle_strand_open(h)?;
+    if slot != 0 && (ifs(h).tube_blocked || slot == ifs(h).tube_left) {
         if let Err(e) = run::run(h, Opts { op: "unload", target: slot, ..Opts::default() }, |h| tube_unload(h, slot).map_err(Fail::from)) {
             // except self.gcode.error
             if !is_internal(&e) {

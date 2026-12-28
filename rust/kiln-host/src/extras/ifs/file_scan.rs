@@ -410,6 +410,10 @@ impl Host {
                 super::exit_in_callback("_watch_print", &e.0);
             }
         }
+        if ifs(self).print_empty && matches!(super::prim::head_state(self), Ok(Some(true))) {
+            ifs(self).print_empty = false;
+        }
+        super::strand::watch(self);
         eventtime + 1.
     }
 
@@ -466,8 +470,11 @@ impl Host {
         if state == Some("printing") && !was_running {
             // A new print (not a resume): its first tool load purges
             super::run::resume_clear(self, "a new print");
+            // Not reported yet: its first answer counts
+            let empty = !matches!(super::prim::head_state(self), Ok(Some(true)));
             let s = ifs(self);
             s.first_swap_pending = true;
+            s.print_empty = empty;
             s.refill_pending = None;
             s.refill_noticed.clear();
             s.refill_notice.clear();

@@ -246,6 +246,7 @@ fn tune_unload(h: &mut Host, chan: i64) -> Result<Option<f64>, OpError> {
     ifs(h).swap_open = Some((chan, 0));
     ops::ensure_hot(h)?;
     // The strand moves from the cut on (_unload_left_in_tube)
+    super::strand::note_move(h, chan, 0)?;
     ifs(h).unload_strand = chan;
     ops::template(h, T_CUT, ops::old_new(chan, 0))?;
     ops::wait_moves(h);
@@ -254,7 +255,7 @@ fn tune_unload(h: &mut Host, chan: i64) -> Result<Option<f64>, OpError> {
     let length = 1.5 * max2(s.cfg.unload_length, s.unload_len());
     let cleared = ops::unload_len(h, chan, Some(length))?;
     ifs(h).unload_strand = 0;
-    ops::set_channel(h, 0)?;
+    ops::set_channel_moved(h, 0, true)?;
     prim::release(h, chan)?;
     ops::template(h, T_AFTER, ops::old_new(chan, 0))?;
     ifs(h).swap_open = None;
@@ -444,6 +445,7 @@ fn tune_channels(h: &mut Host, gcmd: &GCodeCommand) -> Result<Vec<i64>, CommandE
         return Err(cerr("IFS: not connected"));
     }
     h.ifs_refuse_blocked()?;
+    super::strand::refuse_tube_left(h, 0)?;
     if ifs(h).cfg.head_sensor.is_none() {
         return Err(cerr("IFS tuning needs the toolhead sensor (head_sensor in [ifs])"));
     }

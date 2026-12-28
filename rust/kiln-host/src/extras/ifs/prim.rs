@@ -169,6 +169,19 @@ pub fn head_state(h: &mut Host) -> Result<Option<bool>, IfsError> {
     Ok(Some(value <= c.head_below || value >= c.head_above))
 }
 
+/// head_state() where Python can't fail: None too for a sensor kiln-host
+/// doesn't read
+#[optimize(size)]
+pub fn head_known(h: &mut Host) -> Option<bool> {
+    match head_state(h) {
+        Ok(v) => v,
+        Err(e) => {
+            super::skip_not_ported(h, &e.msg);
+            None
+        }
+    }
+}
+
 // ---- the primitives (caller holds the mutex) ----
 
 // IFS._select
@@ -333,13 +346,13 @@ pub(super) fn pull_back_plan(head: Option<bool>, unload_len: f64, tube_len: f64)
 /// error), and whether it blocks the tube: the toolhead sensor reads
 /// clear now (and the tube isn't blocked already)
 #[optimize(size)]
-pub(super) fn pull_back_failed_note(chan: i64, why: &str, head: Option<bool>, tube_blocked: bool) -> (String, bool) {
+pub(super) fn pull_back_failed_note(chan: i64, why: &str, head: Option<bool>, tube_blocked: bool, way: &str) -> (String, bool) {
     if head != Some(false) || tube_blocked {
         return (format!("pulling slot {chan} back failed ({why})"), false);
     }
     (
         format!(
-            "pulling slot {chan} back failed ({why}): its strand may still sit in the tube above the toolhead sensor. IFS_FIND_HEAD_SLOT SLOT={chan} pulls it back; pulled out by hand: IFS_SET_CHANNEL CHANNEL=0"
+            "pulling slot {chan} back failed ({why}): its strand may still sit in the tube above the toolhead sensor. {way}"
         ),
         true,
     )
@@ -397,7 +410,8 @@ fn pull_back_failed_load(h: &mut Host, chan: i64) -> String {
         h.pause(t);
     }
     let head = head_state(h).unwrap_or(None);
-    let (note, block) = pull_back_failed_note(chan, &why, head, ifs(h).tube_blocked);
+    let way = super::strand::tube_way_out(h, chan);
+    let (note, block) = pull_back_failed_note(chan, &why, head, ifs(h).tube_blocked, &way);
     if block {
         // The strand left the sensor (or never reached it) and may still
         // be in the merge: the next load would feed into it
@@ -478,6 +492,7 @@ fn cmd_select(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
 #[optimize(size)]
 fn cmd_feed(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let chan = get_channel(h, gcmd)?;
+    super::strand::refuse_tube_left(h, chan)?;
     refuse_no_head_mcu(h)?;
     let (dl, ds) = {
         let c = &ifs(h).cfg;
@@ -497,6 +512,9 @@ fn cmd_feed(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
 #[optimize(size)]
 fn cmd_retract(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let chan = get_channel(h, gcmd)?;
+    if chan == ifs(h).channel {
+        super::strand::refuse_printing(h, "IFS_RETRACT")?;
+    }
     let (dl, ds) = {
         let c = &ifs(h).cfg;
         (c.unload_length, c.unload_speed)
@@ -543,11 +561,11 @@ mod tests {
     #[optimize(size)]
     fn pull_back_failed_note_as_python() {
         let why = "pull slot 3 back faulted (stall 4): the strand did not move";
-        let (n, b) = pull_back_failed_note(3, why, Some(false), false);
+        let (n, b) = pull_back_failed_note(3, why, Some(false), false, "What to do");
         assert!(b);
-        assert_eq!(n, "pulling slot 3 back failed (pull slot 3 back faulted (stall 4): the strand did not move): its strand may still sit in the tube above the toolhead sensor. IFS_FIND_HEAD_SLOT SLOT=3 pulls it back; pulled out by hand: IFS_SET_CHANNEL CHANNEL=0");
+        assert_eq!(n, "pulling slot 3 back failed (pull slot 3 back faulted (stall 4): the strand did not move): its strand may still sit in the tube above the toolhead sensor. What to do");
         for (head, blocked) in [(Some(true), false), (None, false), (Some(false), true)] {
-            let (n, b) = pull_back_failed_note(3, "x", head, blocked);
+            let (n, b) = pull_back_failed_note(3, "x", head, blocked, "");
             assert!(!b);
             assert_eq!(n, "pulling slot 3 back failed (x)");
         }

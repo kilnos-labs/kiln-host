@@ -173,7 +173,7 @@ impl Host {
     }
 
     // RunoutHelper._runout_event_handler
-    fn runout_event_handler(&mut self, r: RunoutRef, eventtime: f64) {
+    pub(crate) fn runout_event_handler(&mut self, r: RunoutRef, eventtime: f64) {
         // Pausing from inside an event requires that the pause portion
         // of pause_resume execute immediately.
         let mut pause_prefix = "";

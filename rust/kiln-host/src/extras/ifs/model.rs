@@ -77,6 +77,14 @@ pub const MISSED_POLLS: i64 = 3;
 /// ifs.LOADED_GONE_TIME: the loaded slot's IFS sensor and the toolhead
 /// sensor both read empty this long while idle: nothing is loaded any more
 pub const LOADED_GONE_TIME: f64 = 12.;
+/// ifs.LOADED_END_TIME: the loaded slot read empty at the IFS this long,
+/// its strand in the toolhead: the strand's end has left the feeder
+pub const LOADED_END_TIME: f64 = 2.;
+/// ifs.LOADED_END_POLL: until then the status poll comes this often
+pub const LOADED_END_POLL: f64 = 1.;
+/// ifs.PREFEED_KEEP: a pre-feed's back-off leaves this much of a strand fed
+/// less than prefeed_backoff in the feeder at first
+pub const PREFEED_KEEP: f64 = 25.;
 /// ifs.HEAD_REPORT_TIME: after klippy:ready, new filament in the loaded
 /// slot waits this long for the toolhead sensor's first report
 pub const HEAD_REPORT_TIME: f64 = 10.;

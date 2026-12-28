@@ -124,8 +124,15 @@ pub fn reset_after_error(h: &mut Host) -> Result<String, CommandError> {
 #[optimize(size)]
 fn abort_swap(h: &mut Host) {
     let Some((old, new)) = ifs(h).swap_open.take() else { return };
-    let params = vec![("OLD", super::ops::Param::I(old)), ("NEW", super::ops::Param::I(new))];
-    if let Err(e) = super::ops::run_template(h, super::ops::T_ABORT, params) {
+    if new != 0 && super::strand::hand_in_print(h) {
+        // Sent by hand in a running print: the way back a good swap takes,
+        // the print is paused then and goes on from there (tool_change)
+        match super::ops::run_template(h, super::ops::T_AFTER, super::ops::old_new(old, new)) {
+            Ok(()) => return,
+            Err(e) => log::warning(&format!("ifs: after_gcode failed: {}", e.0)),
+        }
+    }
+    if let Err(e) = super::ops::run_template(h, super::ops::T_ABORT, super::ops::old_new(old, new)) {
         log::warning(&format!("ifs: abort_gcode failed: {}", e.0));
     }
 }
@@ -285,21 +292,21 @@ pub(super) fn resume_refusal(need: i64, channel: i64) -> String {
         "no slot is recorded in the toolhead".to_string()
     };
     format!(
-        "RESUME refused: the colour change to slot {need} failed, and {now}. Load slot {need} first (IFS_LOAD SLOT={need}, or Load on the screen), then RESUME. To resume anyway: RESUME FORCE=1"
+        "RESUME refused: the colour change to slot {need} failed, and {now}. Load slot {need} first (IFS_LOAD SLOT={need}), then RESUME. To resume anyway: RESUME FORCE=1"
     )
 }
 
 // IFS.cmd_RESUME_CHECK (_IFS_RESUME_CHECK, from _KILN_RESUME): refused
-// after a failed colour change until its slot is loaded; FORCE=1 resumes
-// anyway
+// after a failed colour change until its slot is loaded, and with no
+// filament in the toolhead; FORCE=1 resumes anyway
 #[optimize(size)]
 pub fn cmd_resume_check(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let channel = ifs(h).channel;
     let need = match resume_check0(ifs(h).resume_needs, channel) {
-        Check0::Pass => return Ok(()),
+        Check0::Pass => return resume_check_head(h, gcmd),
         Check0::Loaded(why) => {
             resume_clear(h, &why);
-            return Ok(());
+            return resume_check_head(h, gcmd);
         }
         Check0::Waits(need) => need,
     };
@@ -310,6 +317,39 @@ pub fn cmd_resume_check(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
         return Ok(());
     }
     Err(cerr(resume_refusal(need, channel)))
+}
+
+// IFS._resume_check_head: a paused print whose toolhead is empty for
+// certain (a runout) would go on without filament. Not homed: nothing is
+// printed yet, and the screen's Load would refuse too
+#[optimize(size)]
+fn resume_check_head(h: &mut Host, gcmd: &GCodeCommand) -> CResult {
+    if ifs(h).refill_busy
+        || !h.pause.as_ref().is_some_and(|p| p.is_paused)
+        || !h.ifs_print_holds_printer()
+        || !super::ops::homed(h)
+        || !(ifs(h).end_loose || super::refill::head_empty(h))
+    {
+        return Ok(());
+    }
+    let check = Check { minval: Some(Num::I(0)), maxval: Some(Num::I(1)), ..Check::NONE };
+    if gcmd.get_int("FORCE", Some(Some(0)), check)?.unwrap() != 0 {
+        h.respond_info("IFS: resuming with FORCE=1, although the toolhead has no filament", true);
+        return Ok(());
+    }
+    Err(cerr(no_filament_refusal(ifs(h).channel)))
+}
+
+/// _resume_check_head's refusal
+#[optimize(size)]
+fn no_filament_refusal(channel: i64) -> String {
+    let (slot, n) = match channel {
+        0 => ("a slot".to_string(), "n".to_string()),
+        c => (format!("slot {c}"), c.to_string()),
+    };
+    format!(
+        "RESUME refused: the toolhead has no filament. Load {slot} first (IFS_LOAD SLOT={n}; new filament into the slot before that if it ran out), then RESUME. To resume anyway: RESUME FORCE=1"
+    )
 }
 
 /// What _IFS_HEAT_GUARD runs (Host; a recording stand-in in the tests)
@@ -418,11 +458,15 @@ mod tests {
         assert_eq!(resume_check0(3, 0), Check0::Waits(3));
         assert_eq!(
             resume_refusal(3, 4),
-            "RESUME refused: the colour change to slot 3 failed, and slot 4 is still recorded in the toolhead, maybe already cut. Load slot 3 first (IFS_LOAD SLOT=3, or Load on the screen), then RESUME. To resume anyway: RESUME FORCE=1"
+            "RESUME refused: the colour change to slot 3 failed, and slot 4 is still recorded in the toolhead, maybe already cut. Load slot 3 first (IFS_LOAD SLOT=3), then RESUME. To resume anyway: RESUME FORCE=1"
+        );
+        assert_eq!(
+            no_filament_refusal(0),
+            "RESUME refused: the toolhead has no filament. Load a slot first (IFS_LOAD SLOT=n; new filament into the slot before that if it ran out), then RESUME. To resume anyway: RESUME FORCE=1"
         );
         assert_eq!(
             resume_refusal(3, 0),
-            "RESUME refused: the colour change to slot 3 failed, and no slot is recorded in the toolhead. Load slot 3 first (IFS_LOAD SLOT=3, or Load on the screen), then RESUME. To resume anyway: RESUME FORCE=1"
+            "RESUME refused: the colour change to slot 3 failed, and no slot is recorded in the toolhead. Load slot 3 first (IFS_LOAD SLOT=3), then RESUME. To resume anyway: RESUME FORCE=1"
         );
     }
 

@@ -252,6 +252,9 @@ pub struct Heater {
     pub last_temp: f64,
     pub smoothed_temp: f64,
     pub target_temp: f64,
+    /// how often set_temp set target_temp (Python: each is a new float
+    /// object; ad5x_setup's kept bed tells its own from a later one)
+    pub target_sets: u32,
     pub last_temp_time: f64,
     pub control: Control,
     pub out: PwmOut,
@@ -279,6 +282,7 @@ impl Heater {
             last_temp: 0.,
             smoothed_temp: 0.,
             target_temp: 0.,
+            target_sets: 0,
             last_temp_time: 0.,
             control,
             out: PwmOut {
@@ -349,6 +353,7 @@ impl Heater {
             )));
         }
         self.target_temp = degrees;
+        self.target_sets = self.target_sets.wrapping_add(1);
         Ok(())
     }
 

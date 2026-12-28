@@ -13,10 +13,10 @@ Either way, Kiln OS starts Python klippy instead whenever kiln-host can't
 run your config and plugins, or fails.
 
 This tree is exported from the bleeding-edge branch of Kiln OS at commit
-e7ced9cc. Kiln OS's v1.3 line builds its `/usr/bin/kiln-host` from
+88567208. Kiln OS's v1.3 line builds its `/usr/bin/kiln-host` from
 this source from v1.3.0-rc3 on: `rust/build.sh rust/kiln-host HOST_DIR`,
-without features, 6163876 bytes, sha256
-`72ff7aa8a11fff4be5ab24cae904f332c9cdf589e72c252c62422061ada9f602`.
+without features, 6294952 bytes, sha256
+`b50ebacf509d63921b02bd35f5a041e684e0bc3a95b3042d54ffb73d83206a7f`.
 
 ## What it is
 
@@ -57,7 +57,33 @@ written before each config read). This is checked against klippy in batch
 mode, on x86-64 and under qemu, with oracle cases on a Creator 5 config;
 it wasn't tested on its own on a printer.
 
-This update follows the changes for Kiln OS v1.3.1-rc5, all in the IFS:
+This update follows the changes for Kiln OS v1.3.1-rc6:
+
+- Continuing a print after a power cut: the state is also saved at every
+  new layer, in a pause and when the bed mesh has changed the height. A
+  height is offered only while the nozzle is known to be at it; while a
+  pause or a colour change lifts or lowers the nozzle, the print is
+  refused. `RESUME_INTERRUPTED` works out where the nozzle stopped on an
+  uneven bed, keeps the print's tool map and the loaded slot, refuses
+  without filament in the toolhead, and the continued print can always be
+  paused.
+- The IFS: filament that ends or stops halfway is noticed in a colour
+  change, an old end left in the toolhead or a tube is pushed out or
+  pulled back, also after a restart, a slot that ran out is loaded again,
+  `RESUME` is refused with an empty toolhead, and unloading by hand is
+  refused while a print runs.
+- The setup wizard measures on a hot, settled bed, and the head leaves the
+  purge box straight to the front.
+- `IFS_MAP_TOOL` in the first lines of a print file counts in loaded mode;
+  the automatic match could replace it a moment later (kiln-host PR #2 by
+  Mariano Dupont, who printed with it on an AD5X).
+
+They are checked against klippy as below, and with whole prints, power
+cuts and restarts on simulated AD5X boards in real time. Apart from
+PR #2 they haven't run on a printer yet.
+
+The update before (bleeding-edge e7ced9cc) followed the changes for Kiln
+OS v1.3.1-rc5, all in the IFS:
 
 - A spool changed while the printer was off: the loaded slot is no longer
   kept as loaded when the toolhead turns out to be empty after the start.
@@ -70,8 +96,8 @@ This update follows the changes for Kiln OS v1.3.1-rc5, all in the IFS:
 They are checked against klippy as below, but haven't run on a printer
 yet.
 
-The update before (bleeding-edge bdec2d0d) followed the changes for Kiln
-OS v1.3.1-rc4:
+Before it (bleeding-edge bdec2d0d) came the changes for Kiln OS
+v1.3.1-rc4:
 
 - `BED_SOAK_CALIBRATE` cleans the nozzle at the purge box after homing,
   with the bed heater still off (Kiln OS PR #138 and kiln-host PR #1 by
@@ -87,7 +113,7 @@ OS v1.3.1-rc4:
 They are checked against klippy as below, but haven't run on a printer
 yet.
 
-Before it (bleeding-edge 751bc479) came the changes for Kiln OS
+Before that (bleeding-edge 751bc479) came the changes for Kiln OS
 v1.3.1-rc2:
 
 - `SAVE_CONFIG` and the setup wizard's last step wait for the queued
@@ -161,10 +187,10 @@ Measured by the tests (details in [docs/TESTING.md](docs/TESTING.md)):
   on x86-64 and within 3 ulp on MIPS, where the printer's math library
   rounds a few functions differently.
 - 461 config cases give the same results as klippy.
-- 432 Rust tests pass (`cargo test --workspace` with the test-harness
+- 441 Rust tests pass (`cargo test --workspace` with the test-harness
   features).
-- 210 live replay scenarios match klippy's traces.
-- 2229 of 2229 items of Kiln OS's own Python are covered (tested or
+- 269 live replay scenarios match klippy's traces.
+- 2388 of 2388 items of Kiln OS's own Python are covered (tested or
   justified).
 - The oracle checks also run on the MIPS build under qemu.
 

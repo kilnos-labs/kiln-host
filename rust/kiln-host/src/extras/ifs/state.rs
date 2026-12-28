@@ -275,6 +275,9 @@ pub struct Ifs {
     pub tuned: Tuned,
     pub tune_progress: Option<f64>,
     pub first_swap_pending: bool,
+    /// the toolhead sensor has seen no filament since this print started: no
+    /// runout is on its way
+    pub print_empty: bool,
     pub tune_unloaded: i64,
     pub head_found: i64,
     pub find_result: String,
@@ -283,6 +286,25 @@ pub struct Ifs {
     pub tube_slot: i64,
     pub find_strand: Option<i64>,
     pub unload_strand: i64,
+    /// IFS.strand_move: the strand a swap or unload is moving, saved
+    /// before it moves (ifs_strand_move): (slot taken out, slot loaded)
+    pub strand_move: Option<(i64, i64)>,
+    /// the slot whose strand the last session left moving, until the
+    /// toolhead sensor has reported (strand.rs)
+    pub strand_open: i64,
+    /// that slot, with the toolhead empty: its strand may sit in the tube
+    pub tube_left: i64,
+    /// the loaded slot, once its strand's end has left the IFS feeder;
+    /// saved_end: ifs_loaded_end as saved
+    pub loaded_end: i64,
+    pub saved_end: i64,
+    /// that end was pushed up to the toolhead sensor by a pre-feed
+    /// (ifs_loaded_end negative); pushed_end: not recorded yet
+    pub end_loose: bool,
+    pub pushed_end: i64,
+    /// mm between that end and the new strand behind it
+    pub end_gap: f64,
+    pub end_since: Option<(i64, f64)>,
     /// IFS.load_fed: during a load, the IFS has fed the lane (an F10 it
     /// accepted, or the feeder moved): after a failure the lane's tip may
     /// sit in the merge (prim::pull_back_failed_load, Discord report #17)
@@ -299,6 +321,7 @@ impl Ifs {
     #[optimize(size)]
     pub fn new(shape: &IfsShape, mutex: kiln_reactor::Mutex, mcu_dict_version: Option<String>) -> Ifs {
         let cfg = Cfg::from_shape(shape);
+        let end_gap = cfg.prefeed_backoff;
         let count = cfg.channels_fixed.unwrap_or(UNIT_CHANNELS);
         Ifs {
             auto_refill: shape.bool("auto_refill"),
@@ -374,10 +397,20 @@ impl Ifs {
             tuned: Tuned::default(),
             tune_progress: None,
             first_swap_pending: false,
+            print_empty: false,
             tune_unloaded: 0,
             head_found: 0,
             find_result: String::new(),
             find_open: false,
+            strand_move: None,
+            strand_open: 0,
+            tube_left: 0,
+            loaded_end: 0,
+            saved_end: 0,
+            end_loose: false,
+            pushed_end: 0,
+            end_gap,
+            end_since: None,
             tube_blocked: false,
             tube_slot: 0,
             find_strand: None,
@@ -715,6 +748,8 @@ impl Host {
         };
         s.find_open = matches!(get("ifs_find_open"), Some(PyVal::Bool(true)));
         s.tube_blocked = matches!(get("ifs_tube_blocked"), Some(PyVal::Bool(true)));
+        super::strand::load_end(s, get("ifs_loaded_end"));
+        super::strand::load_move(s, get("ifs_strand_move"));
         s.tuned = Tuned {
             speed: positive_num(get("ifs_speed")),
             unload_dist: positive_num(get("ifs_unload_dist")),
@@ -749,7 +784,28 @@ impl Host {
     // a guess or a user's word saved before the channel, Kiln's own after
     #[optimize(size)]
     pub fn ifs_set_channel(&mut self, chan: i64, source: &str) -> CResult {
-        ifs(self).start_slot = 0;
+        self.ifs_set_channel_moved(chan, source, false)
+    }
+
+    /// _set_channel(chan, source, moved): moved: a step of the swap or
+    /// unload _note_strand_move saved
+    #[optimize(size)]
+    pub fn ifs_set_channel_moved(&mut self, chan: i64, source: &str, moved: bool) -> CResult {
+        let s = ifs(self);
+        s.start_slot = 0;
+        s.tube_left = 0;
+        if !moved {
+            super::strand::drop_move(self)?;
+        }
+        let s = ifs(self);
+        // (named by hand: the user's word, also over an old record of its end)
+        if chan != s.loaded_end || source == "user" {
+            s.loaded_end = 0;
+            s.end_loose = false;
+            if s.saved_end != 0 {
+                super::strand::save_loaded_end(self)?;
+            }
+        }
         let source = if chan != 0 { source } else { "" };
         let keep = SAVED_SOURCES.contains(&source).then(|| source.to_string());
         let s = ifs(self);
@@ -809,13 +865,13 @@ impl Host {
         }
         if s.tube_slot != 0 {
             let t = s.tube_slot;
+            let way = super::strand::tube_way_out(self, t);
             return Err(cerr(format!(
-                "IFS: slot {t}'s filament sits in the tube above the toolhead sensor (an unload or find that did not finish): IFS_FIND_HEAD_SLOT SLOT={t} pulls it back; pulled out by hand: IFS_SET_CHANNEL CHANNEL=0"
+                "IFS: slot {t}'s filament sits in the tube above the toolhead sensor (an unload or find that did not finish): {way}"
             )));
         }
-        Err(cerr(
-            "IFS: filament from an unknown slot sits in the tube above the toolhead sensor: IFS_FIND_HEAD_SLOT SLOT=n (the slot it is from) pulls it back; pulled out by hand: IFS_SET_CHANNEL CHANNEL=0",
-        ))
+        let way = super::strand::tube_way_out(self, 0);
+        Err(cerr(format!("IFS: filament from an unknown slot sits in the tube above the toolhead sensor: {way}")))
     }
 
     // IFS._refill_check_backup: a print loaded chan with auto-refill on

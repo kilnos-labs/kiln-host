@@ -1,7 +1,7 @@
 //! Kiln's klipper/extras/ad5x_setup.py (v1.0.1-next c783e3df; v1.1.0's
 //! cabf2112 since stage 8 S0: a NaN or inf DELTA or saved offset refused): the setup
-//! wizard's steps (SETUP_WIZARD_STEP STEP=selfcheck|pid|mesh|shaper|
-//! filament|ifs|trash|zoffset|soak|summary|finish), the
+//! wizard's steps (SETUP_WIZARD_STEP STEP=selfcheck|shaper|trash|soak|
+//! pid|mesh|filament|ifs|zoffset|summary|finish), the
 //! ad5x_setup/control endpoint, printer.ad5x_setup, the patch guard on
 //! ad5x_weight's samples, and its own SAVE_CONFIG (ad5x.cfg's values to
 //! the tuning file, a probe z_offset to the saved Z offset; configfile's
@@ -32,7 +32,20 @@ use crate::webhooks::request::{dict_get_str, py_float, WebRequest};
 use crate::webhooks::WebErr;
 
 // Order on the screen
-pub const STEPS: [&str; 11] = ["selfcheck", "pid", "mesh", "shaper", "filament", "ifs", "trash", "zoffset", "soak", "summary", "finish"];
+pub const STEPS: [&str; 11] = ["selfcheck", "shaper", "trash", "soak", "pid", "mesh", "filament", "ifs", "zoffset", "summary", "finish"];
+
+// Steps a bed kept hot by an earlier one (KEEP_BED=1) stays on for
+const BED_STEPS: [&str; 5] = ["pid", "mesh", "filament", "ifs", "zoffset"];
+// Steps that move the head: one still in the purge box leaves it first
+const MOVE_STEPS: [&str; 8] = ["selfcheck", "shaper", "trash", "soak", "pid", "mesh", "ifs", "zoffset"];
+// Steps that end with the head out of the box, also failed or aborted
+const BOX_STEPS: [&str; 3] = ["trash", "soak", "mesh"];
+// C: a kept bed this far under its target has to settle again
+const BED_DIP: f64 = 7.;
+// The soak step's cool-down (ad5x_setup.py COLD_BED, COOL_DROP, COOL_STALL)
+const COLD_BED: f64 = 40.;
+const COOL_DROP: f64 = 0.5;
+const COOL_STALL: f64 = 300.;
 
 // PRINT_START's status lines -> printer.ad5x_setup action
 const START_ACTIONS: [(&str, &str); 7] = [
@@ -121,6 +134,21 @@ enum ProgressFn {
     Ifs,
 }
 
+/// self.bed: the bed kept hot from step to step
+#[derive(Clone)]
+struct Bed {
+    target: f64,
+    /// C it heated from
+    start: f64,
+    /// when it got there
+    hot: Option<f64>,
+    /// when it goes off without a next step (None in a step)
+    off: Option<f64>,
+    /// Heater.target_sets as the step left it (Python: the heater's
+    /// target_temp object, compared with "is")
+    set: u32,
+}
+
 /// AD5XSetup (Host.pkg_s.setup)
 pub struct Setup {
     // config
@@ -193,6 +221,8 @@ pub struct Setup {
     guard_count: i64,
     guard_peak: f64,
     guard_hit: Option<String>,
+    bed: Option<Bed>,
+    bed_timer: kiln_reactor::Timer<Host>,
 }
 
 /// One self-check entry {'name', 'ok', 'detail', 'required'}
@@ -263,6 +293,8 @@ fn bv(v: &kiln_config::PyVal) -> bool {
 // registrations; SAVE_CONFIG keeps configfile's handler as `save_config`
 #[optimize(size)]
 pub fn load_config(p: &mut Printer, config: &ConfigWrapper) -> kiln_config::Result<Object> {
+    // self.bed_timer = self.reactor.register_timer(self._bed_tick)
+    let bed_timer = load::build(p).borrow().reactor.register_timer("_bed_tick", std::rc::Rc::new(bed_tick), kiln_reactor::NEVER);
     // self.save_config = self.gcode.register_command('SAVE_CONFIG', None)
     let prev = p.gcode.handlers(true).get("SAVE_CONFIG").cloned();
     let o = (p.registry.shape("ad5x_setup").load_config.unwrap())(p, config)?;
@@ -338,6 +370,8 @@ pub fn load_config(p: &mut Printer, config: &ConfigWrapper) -> kiln_config::Resu
             guard_count: 0,
             guard_peak: 0.,
             guard_hit: None,
+            bed: None,
+            bed_timer,
         }
     };
     super::modules(p).borrow_mut().x.pkg_s.setup = Some(Box::new(s));
@@ -952,6 +986,13 @@ fn start(h: &mut Host, step: &str, params: Vec<(String, String)>, inline: bool) 
         return Err(refuse("printing", "SETUP_WIZARD_STEP: no setup step during a print"));
     }
     let started = kiln_py::round_ndigits(wall_time(), 1);
+    if st(h).bed.is_some() {
+        if BED_STEPS.contains(&step) {
+            st(h).bed.as_mut().unwrap().off = None;
+        } else {
+            bed_off(h);
+        }
+    }
     let s = st(h);
     s.step = step.to_string();
     s.state = "running".into();
@@ -992,6 +1033,9 @@ fn wall_time() -> f64 {
 fn run_step(h: &mut Host, step: &str, params: &[(String, String)], inline: bool) {
     st(h).inline = inline;
     let r: SR<()> = (|| {
+        if MOVE_STEPS.contains(&step) {
+            leave_box(h)?;
+        }
         run_step_fn(h, step, params)?;
         let s = st(h);
         if s.state == "running" || s.state == "waiting_user" {
@@ -1049,10 +1093,19 @@ fn run_step(h: &mut Host, step: &str, params: &[(String, String)], inline: bool)
         }
     }
     restore_heaters(h);
+    let now = h.monotonic();
+    let sets = h.pkg_h.heater_index("heater_bed").map_or(0, |i| h.pkg_h.heaters[i].target_sets);
     let s = st(h);
     s.abort_requested = false;
     s.guard_hit = None;
     s.inline = false;
+    if s.state == "aborted" || s.state == "failed" {
+        // off with the other heaters
+        s.bed = None;
+    } else if let Some(bed) = s.bed.as_mut() {
+        bed.off = Some(now + s.user_timeout);
+        bed.set = sets;
+    }
 }
 
 #[optimize(size)]
@@ -1140,6 +1193,12 @@ fn make_safe(h: &mut Host, step: &str) -> Result<(), CommandError> {
         script.push("M84 X Y E".into());
         if let Some(z) = st(h).z_saved.clone() {
             script.push(format!("SAVE_VARIABLE VARIABLE=zoffset VALUE=\"{}\"", pyval::repr(&z)));
+        }
+    } else if BOX_STEPS.contains(&step) {
+        match box_exit(h) {
+            Ok(line) => script.extend(line),
+            Err(E::Cmd(e)) => return Err(e),
+            Err(E::Aborted) => {}
         }
     }
     for line in script {
@@ -1243,6 +1302,28 @@ fn home(h: &mut Host, z: bool) -> SR<()> {
     Ok(())
 }
 
+// AD5XSetup._box_exit: the move out of the purge box along Y with the head
+// in it, else none
+#[optimize(size)]
+fn box_exit(h: &mut Host) -> SR<Option<String>> {
+    let y = h.mh.th.commanded_pos[1];
+    let out = purge_box_pos(h)?.1 - 9.;
+    // (.5: homing leaves Y a little past 220, and the move is rounded)
+    if !homed(h) || y <= out + 0.5 {
+        return Ok(None);
+    }
+    Ok(Some(format!("G90\nG1 Y{} F3000", py::fmt_f(out, 1))))
+}
+
+// AD5XSetup._leave_box
+#[optimize(size)]
+fn leave_box(h: &mut Host) -> SR<()> {
+    match box_exit(h)? {
+        Some(script) => gcode(h, &script),
+        None => Ok(()),
+    }
+}
+
 // AD5XSetup._to_centre: over the patch centre at Z10, the bed up first
 #[optimize(size)]
 fn to_centre(h: &mut Host) -> SR<()> {
@@ -1329,6 +1410,156 @@ fn heat_and_wait(h: &mut Host, targets: &[(&str, f64)], prog: (f64, f64)) -> SR<
         pause(h, 1.)?;
     }
     Ok(())
+}
+
+// ---- the bed kept hot from step to step ----
+
+// AD5XSetup._bed_track: the bed goes to target now and stays there
+#[optimize(size)]
+fn bed_track(h: &mut Host, target: f64) -> SR<()> {
+    if st(h).bed.as_ref().is_some_and(|b| b.target == target) {
+        return Ok(());
+    }
+    let i = heater(h, "heater_bed")?;
+    let start = temp(h, i);
+    let s = st(h);
+    s.bed = Some(Bed { target, start, hot: None, off: None, set: 0 });
+    let t = s.bed_timer.clone();
+    h.reactor.update_timer(&t, kiln_reactor::NOW);
+    Ok(())
+}
+
+// AD5XSetup._bed_off
+#[optimize(size)]
+fn bed_off(h: &mut Host) {
+    st(h).bed = None;
+    if let Some(i) = h.pkg_h.heater_index("heater_bed") {
+        let _ = h.pkg_h.heaters[i].set_temp(0.);
+    }
+}
+
+/// the bed heater's (temperature, target) from its get_status
+#[optimize(size)]
+fn bed_status(h: &mut Host) -> (f64, f64) {
+    let v = status_of(h, "heater_bed");
+    let f = |k: &str| match key(&v, k) {
+        Some(PyVal::Float(t)) => t,
+        Some(PyVal::Int(t)) => t as f64,
+        v => panic!("ad5x_setup: heater_bed's {k} is {v:?}"),
+    };
+    (f("temperature"), f("target"))
+}
+
+// AD5XSetup._bed_tick: once a second while the bed is kept hot; without a
+// next step for user_timeout it goes off
+#[optimize(size)]
+fn bed_tick(h: &mut Host, eventtime: f64) -> f64 {
+    if st(h).bed.is_none() {
+        return kiln_reactor::NEVER;
+    }
+    let (temp, target) = bed_status(h);
+    let bed = st(h).bed.as_mut().unwrap();
+    if bed.hot.is_none() {
+        bed.start = py::min2(bed.start, temp);
+        if temp >= bed.target - 1. {
+            bed.hot = Some(eventtime);
+        }
+    } else if temp < bed.target - BED_DIP {
+        bed.hot = None;
+        bed.start = temp;
+    }
+    let (want, set) = (bed.target, bed.set);
+    if let Some(mut off) = bed.off {
+        let sets = h.pkg_h.heater_index("heater_bed").map_or(0, |i| h.pkg_h.heaters[i].target_sets);
+        if target != want || printing(h) || sets != set {
+            // Switched off or set by someone else, or a print's now
+            st(h).bed = None;
+            return kiln_reactor::NEVER;
+        }
+        if in_use(h, eventtime) {
+            off = eventtime + st(h).user_timeout;
+            st(h).bed.as_mut().unwrap().off = Some(off);
+        }
+        if eventtime >= off {
+            bed_off(h);
+            let ut = st(h).user_timeout;
+            h.respond_info(&format!("AD5X setup: no next step for {} min: bed heater off", py::fmt_f(ut / 60., 0)), true);
+            return kiln_reactor::NEVER;
+        }
+    }
+    eventtime + 1.
+}
+
+// AD5XSetup._in_use: the nozzle is heated, or moves are running
+#[optimize(size)]
+fn in_use(h: &mut Host, eventtime: f64) -> bool {
+    h.pkg_h.heater_index("extruder").is_some_and(|i| h.pkg_h.heaters[i].target_temp > 0.) || h.idle_timeout_state(eventtime) == "Printing"
+}
+
+/// int(params.get('KEEP_BED', 0) or 0)
+#[optimize(size)]
+fn keep_bed_param(params: &[(String, String)]) -> SR<bool> {
+    match param(params, "KEEP_BED") {
+        Some(v) if !v.is_empty() => Ok(py_int_param(v)? != 0),
+        _ => Ok(false),
+    }
+}
+
+// AD5XSetup._bed_end: a step's end, the bed stays hot with KEEP_BED=1
+#[optimize(size)]
+fn bed_end(h: &mut Host, params: &[(String, String)]) -> SR<()> {
+    let mut target = 0.;
+    if keep_bed_param(params)? {
+        target = st(h).mesh_bed;
+        bed_track(h, target)?;
+    } else {
+        st(h).bed = None;
+    }
+    gcode_raw(h, &format!("SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET={}", g(target)))?;
+    Ok(())
+}
+
+// AD5XSetup._settle_bed: before the mesh, the nozzle in the purge box
+#[optimize(size)]
+fn settle_bed(h: &mut Host) -> SR<()> {
+    let bed = st(h).bed.clone().expect("tracked by step_mesh");
+    let mut now = h.monotonic();
+    if batch(h) {
+        return Ok(());
+    }
+    let Some(soak) = h.pkg_r.soak.as_ref() else {
+        return Ok(());
+    };
+    let seconds = super::ad5x_soak::settle_seconds(soak, bed.target, bed.start).map_err(|e| E::Cmd(internal(e)))?;
+    // (hot: up to a second behind the heat wait)
+    let end = bed.hot.unwrap_or(now) + seconds;
+    if end - now < 1. {
+        return Ok(());
+    }
+    log::info(&format!("ad5x_setup: bed settling: {} s, from {} C", py::fmt_f(seconds, 0), py::fmt_f(bed.start, 0)));
+    gcode(h, "_PURGE_BOX")?;
+    act(h, "settling", 0);
+    set(h, Some("Waiting for the bed to settle"), Some(0.3));
+    let mut awake = now + 60.;
+    while now < end - 1. {
+        let left = (end - now) as i64;
+        // (not a log line a second)
+        st(h).message = PyVal::str(&format!("Waiting for the bed to settle at {} C: {}:{:02} left", py::fmt_f(bed.target, 0), left / 60, left % 60));
+        pause(h, 1.)?;
+        now = h.monotonic();
+        if bed_status(h).1 != bed.target {
+            return Err(E::Cmd(cerr("The bed heater was switched off or changed while the bed settled: start the step again")));
+        }
+        if now >= awake {
+            // Keeps the idle timeout (heaters and motors off) away
+            gcode(h, "G4 P1")?;
+            awake = now + 60.;
+        }
+    }
+    // Out of the box the way it went in
+    let y = purge_box_pos(h)?.1;
+    gcode(h, &format!("G90\nG1 Y{} F3000", py::fmt_f(y - 9., 1)))?;
+    to_centre(h)
 }
 
 // AD5XSetup._pid_progress
@@ -1542,8 +1773,16 @@ fn step_pid(h: &mut Host, params: &[(String, String)]) -> SR<()> {
         set(h, Some("PID: not tuned in Klipper test mode"), Some(1.));
         return Ok(());
     }
-    let mut results = Vec::new();
     let n = heaters.len();
+    if heaters[n - 1].0 == "heater_bed" {
+        // The bed heats while the nozzle is tuned, as in a print
+        let bed = st(h).pid_bed;
+        bed_track(h, bed)?;
+        if n > 1 {
+            gcode(h, &format!("SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET={}", g(bed)))?;
+        }
+    }
+    let mut results = Vec::new();
     for (i, (name, label, target)) in heaters.into_iter().enumerate() {
         let prog = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
         act(h, &format!("pid_{label}"), 0);
@@ -1568,6 +1807,9 @@ fn step_pid(h: &mut Host, params: &[(String, String)]) -> SR<()> {
         };
         results.push(format!("{label} Kp={kp} Ki={ki} Kd={kd}"));
     }
+    if st(h).bed.is_some() {
+        bed_end(h, params)?;
+    }
     result(h, "pid", &results.join(", "));
     st(h).pending_save = true;
     set(h, Some("PID values ready to save"), Some(1.));
@@ -1577,17 +1819,15 @@ fn step_pid(h: &mut Host, params: &[(String, String)]) -> SR<()> {
 // AD5XSetup._step_mesh
 #[optimize(size)]
 fn step_mesh(h: &mut Host, params: &[(String, String)]) -> SR<()> {
-    // int(params.get('KEEP_BED', 0) or 0)
-    let keep_bed = match param(params, "KEEP_BED") {
-        Some(v) if !v.is_empty() => py_int_param(v)?,
-        _ => 0,
-    };
+    let keep_bed = keep_bed_param(params)?;
     // Z homed again when already homed: the first probe below runs on it
     home(h, true)?;
     to_centre(h)?;
     let mut r: SR<()> = (|| {
         let (bedt, nozt) = (st(h).mesh_bed, st(h).mesh_nozzle);
+        bed_track(h, bedt)?;
         heat_and_wait(h, &[("heater_bed", bedt), ("extruder", nozt)], (0., 0.3))?;
+        settle_bed(h)?;
         act(h, "cleaning", 0);
         set(h, Some("Cleaning the nozzle on the bed edge"), Some(0.32));
         gcode(h, "G90\n_SET_GCODE_OFFSET Z=0\nG1 Z5 F800\nG1 X60 Y-3 F30000\nWEIGHT_TARE\nPROBE")?;
@@ -1610,7 +1850,8 @@ fn step_mesh(h: &mut Host, params: &[(String, String)]) -> SR<()> {
         r = Err(E::Cmd(e));
     }
     r?;
-    if keep_bed == 0 {
+    if !keep_bed {
+        st(h).bed = None;
         gcode(h, "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=0")?;
     }
     let Some(mesh) = h.pkg_m2.mesh.as_ref() else {
@@ -1932,6 +2173,8 @@ fn step_zoffset(h: &mut Host, params: &[(String, String)]) -> SR<()> {
     s.z_reprint = false;
     s.z_patched = false;
     s.zoffset_plan = None;
+    // A bed kept hot stays on: PRINT_START's and PRINT_END's from here
+    s.bed = None;
     let keep = param(params, "HEAD").is_some_and(|v| py::strip(v).to_uppercase() == "KEEP") || s.head_how == "keep";
     if is_ifs(h) {
         tube_check(h)?;
@@ -2127,7 +2370,15 @@ fn clear_bed(h: &mut Host) -> SR<()> {
     s.prompt = Some("clear_bed");
     s.state = "waiting_user".into();
     act(h, "waiting", 0);
-    set(h, Some("Remove the test print from the bed, then continue"), Some(0.95));
+    let mut text = "Remove the test print from the bed, then continue".to_string();
+    if !batch(h) {
+        let i = heater(h, "heater_bed")?;
+        let t = temp(h, i);
+        if t >= COLD_BED {
+            text.push_str(&format!(". Careful, the bed is still hot ({} C)", py::fmt_f(t, 0)));
+        }
+    }
+    set(h, Some(&text), Some(0.95));
     let end = h.monotonic() + st(h).user_timeout;
     let r: SR<()> = (|| {
         while !st(h).z_accept {
@@ -2316,6 +2567,7 @@ fn step_trash(h: &mut Host) -> SR<()> {
     }
     st(h).state = "running".into();
     gcode(h, "G1 Z10 F3000")?;
+    leave_box(h)?;
     let (x, y) = purge_box_pos(h)?;
     result(h, "trash", &format!("box at X{} Y{}", py::fmt_f(x, 1), py::fmt_f(y, 1)));
     set(h, Some("Purge box checked"), Some(1.));
@@ -2342,35 +2594,65 @@ fn purge_box_pos(h: &mut Host) -> SR<(f64, f64)> {
 // AD5XSetup._step_soak
 #[optimize(size)]
 fn step_soak(h: &mut Host, params: &[(String, String)]) -> SR<()> {
-    let bed = heater(h, "heater_bed")?;
-    // self._temp(bed) > 40. and not int(params.get('FORCE', 0) or 0):
-    // FORCE is read only for a warm bed
-    let warm = temp(h, bed) > 40.;
-    let force = |_: ()| -> SR<i128> {
-        match param(params, "FORCE") {
-            Some(v) if !v.is_empty() => Ok(py_int_param(v)?),
-            _ => Ok(0),
-        }
+    // not int(params.get('FORCE', 0) or 0)
+    let force = match param(params, "FORCE") {
+        Some(v) if !v.is_empty() => py_int_param(v)?,
+        _ => 0,
     };
-    if warm && force(())? == 0 {
-        gcode_raw(h, "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=0")?;
-        let end = h.monotonic() + st(h).heat_timeout;
-        act(h, "cooling", 0);
-        while temp(h, bed) > 40. {
-            let t = temp(h, bed);
-            set(h, Some(&format!("Waiting for the bed to cool below 40 C (now {} C)", py::fmt_f(t, 0))), Some(0.));
-            if h.monotonic() > end {
-                return Err(E::Cmd(cerr("The bed did not cool below 40 C in time")));
-            }
-            pause(h, 1.)?;
-        }
+    if force == 0 {
+        cool_bed(h)?;
     }
     act(h, "soak", 0);
-    set(h, Some("Bed soak calibration at 60 C (about 15 minutes)"), Some(0.05));
+    set(h, Some("Bed soak calibration at 60 C (about 30 minutes)"), Some(0.05));
     gcode(h, "BED_SOAK_CALIBRATE BED=60")?;
-    gcode_raw(h, "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=0")?;
+    bed_end(h, params)?;
+    let now = h.monotonic();
+    if let Some(bed) = st(h).bed.as_mut().filter(|b| b.target == 60.) {
+        // Measured until it had settled
+        bed.start = 60.;
+        bed.hot = Some(now);
+    }
     result(h, "soak", "calibrated at 60 C");
     set(h, Some("Bed soak calibrated"), Some(1.));
+    Ok(())
+}
+
+// AD5XSetup._cool_bed: the heater off until the bed is below COLD_BED,
+// however long that takes, as long as it gets cooler
+#[optimize(size)]
+fn cool_bed(h: &mut Host) -> SR<()> {
+    const OFF: &str = "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=0";
+    let bed = heater(h, "heater_bed")?;
+    let mut t = temp(h, bed);
+    if t <= COLD_BED {
+        return Ok(());
+    }
+    gcode_raw(h, OFF)?;
+    act(h, "cooling", 0);
+    let (mut low, mut since) = (t, h.monotonic());
+    while t > COLD_BED {
+        let text = format!("Waiting for the bed to cool below {} C (now {} C)", py::fmt_f(COLD_BED, 0), py::fmt_f(t, 0));
+        if !matches!(&st(h).message, PyVal::Str(m) if **m == *text) {
+            set(h, Some(&text), Some(0.));
+        }
+        pause(h, 1.)?;
+        let now = h.monotonic();
+        let target;
+        (t, target) = bed_status(h);
+        if target > 0. {
+            // Switched on meanwhile (Fluidd, a macro)
+            gcode_raw(h, OFF)?;
+        }
+        if t <= low - COOL_DROP {
+            (low, since) = (t, now);
+        } else if now - since > COOL_STALL {
+            return Err(E::Cmd(cerr(format!(
+                "The bed stays at {} C and no longer cools; this step needs it below {} C. Is the room that warm, or does the bed still heat? Retry later or skip this step",
+                py::fmt_f(t, 0),
+                py::fmt_f(COLD_BED, 0)
+            ))));
+        }
+    }
     Ok(())
 }
 
@@ -2674,12 +2956,9 @@ mod tests {
     #[test]
     #[optimize(size)]
     fn steps_order() {
-        // on the screen: the filament step before the IFS tuning, mesh and
-        // the purge box before the Z offset, the soak after the IFS
-        let at = |s: &str| STEPS.iter().position(|x| *x == s).unwrap();
-        assert!(at("filament") < at("ifs") && at("mesh") < at("zoffset") && at("trash") < at("zoffset"));
-        assert!(at("ifs") < at("soak") && at("soak") < at("summary") && at("summary") < at("finish"));
-        assert_eq!(STEPS.join(","), "selfcheck,pid,mesh,shaper,filament,ifs,trash,zoffset,soak,summary,finish");
+        // on the screen: the purge box, the soak from cold, then the steps
+        // on the hot bed (test_ad5x_setup.py)
+        assert_eq!(STEPS.join(","), "selfcheck,shaper,trash,soak,pid,mesh,filament,ifs,zoffset,summary,finish");
     }
 
     #[test]

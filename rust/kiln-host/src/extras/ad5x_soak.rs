@@ -27,6 +27,10 @@ const CENTRE: (f64, f64) = (107.5, 107.5);
 const POINTS5: [(f64, f64); 5] = [CENTRE, (30., 30.), (185., 30.), (185., 185.), (30., 185.)];
 /// C: a bed this close to the target at the start needs none
 const HOT: f64 = 5.;
+/// s per degree before the whole plate is probed, not calibrated
+const MESH_PER_DEGREE: f64 = 20.;
+/// s: BED_SOAK_CALIBRATE measures no longer than that
+const MESH_MAX: f64 = 1500.;
 
 pub const COMMANDS: [&str; 5] = ["BED_SOAK_CALIBRATE", "BED_SOAK_START", "BED_SOAK_ENABLE", "BED_SOAK_WAIT", "_PRINT_START_HEAT"];
 
@@ -161,6 +165,28 @@ pub fn soak_seconds(bed: f64, start: f64, calibration: &[(String, PyVal)], per_d
         why.push_str(&format!("; calibration at {} C has no settle time, BED_SOAK_CALIBRATE again", unreadable.join(", ")));
     }
     Ok((py::min2(rise * per_degree, max_s), why))
+}
+
+/// BedSoak.settle_seconds(bed, start): from the bed reaching bed until the
+/// whole plate has settled, for the setup wizard's mesh
+#[optimize(size)]
+pub fn settle_seconds(s: &BedSoak, bed: f64, start: f64) -> Result<f64, String> {
+    if !s.enabled {
+        return Ok(0.);
+    }
+    let mut cals = s.calibration.clone();
+    for (_, cal) in &mut cals {
+        let PyVal::Dict(items) = cal else { continue };
+        let none = PyVal::None;
+        let Some(corners) = finite(dict_get_str(items, "settle_corners").unwrap_or(&none))? else { continue };
+        if corners > finite(dict_get_str(items, "settle").unwrap_or(&none))?.unwrap_or(0.) {
+            match items.iter_mut().find(|(k, _)| matches!(k, PyVal::Str(k) if k == "settle")) {
+                Some((_, v)) => *v = PyVal::Float(corners),
+                None => items.push((PyVal::str("settle"), PyVal::Float(corners))),
+            }
+        }
+    }
+    Ok(soak_seconds(bed, start, &cals, MESH_PER_DEGREE, MESH_MAX)?.0)
 }
 
 /// Python float divmod(x, y) (floatobject.c float_divmod): (x // y, x % y)
@@ -989,6 +1015,24 @@ mod tests {
         // caught by _finite (TypeError, ValueError only)
         let big = vec![("70".to_string(), PyVal::dict(vec![("settle", PyVal::BigInt("1".repeat(400)))]))];
         assert_eq!(soak_seconds(72., 20., &big, 3., 600.).unwrap_err(), "OverflowError: int too large to convert to float");
+    }
+
+    #[test]
+    #[optimize(size)]
+    fn settle_seconds_as_python() {
+        // test_ad5x_soak.py's settle_seconds checks
+        let mut s = BedSoak { calibration: Vec::new(), running: false, last: Vec::new(), soak: 0., until: 0., mode: String::new(), points: 1, enabled: true, abort: false, cancel: false, hooked: false };
+        let cal = |v: Vec<(&str, PyVal)>| vec![("60".to_string(), PyVal::dict(v))];
+        assert_eq!([(60., 20.), (110., 20.), (60., 56.)].map(|(b, f)| settle_seconds(&s, b, f).unwrap()), [800., 1500., 0.]);
+        s.calibration = cal(vec![("settle", PyVal::Int(1140)), ("settle_corners", PyVal::Int(780)), ("from", PyVal::Int(20))]);
+        assert_eq!([(60., 20.), (60., 40.)].map(|(b, f)| settle_seconds(&s, b, f).unwrap()), [1140., 570.]);
+        s.calibration = cal(vec![("settle", PyVal::Int(300)), ("settle_corners", PyVal::Int(780)), ("from", PyVal::Int(20))]);
+        assert_eq!(settle_seconds(&s, 60., 20.).unwrap(), 780.);
+        s.calibration = cal(vec![("settle", PyVal::str("x"))]);
+        s.calibration.push(("70".into(), PyVal::None));
+        assert_eq!(settle_seconds(&s, 60., 20.).unwrap(), 800.);
+        s.enabled = false;
+        assert_eq!(settle_seconds(&s, 60., 20.).unwrap(), 0.);
     }
 
     #[test]

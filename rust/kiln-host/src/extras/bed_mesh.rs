@@ -1101,6 +1101,15 @@ impl Host {
         Ok(())
     }
 
+    /// ad5x_resume: how much higher the mesh has a nozzle at `a` than at `b`,
+    /// at G-code Z gz (calc_z, get_z_factor)
+    pub(crate) fn bed_mesh_z_between(&mut self, a: (f64, f64), b: (f64, f64), gz: f64) -> Result<f64, CommandError> {
+        let bm = self.mesh();
+        let bm = bm.borrow();
+        let Some(zm) = bm.z_mesh.as_ref() else { return Ok(0.) };
+        Ok((zm.calc_z(a.0, a.1)? - zm.calc_z(b.0, b.1)?) * bm.get_z_factor(gz))
+    }
+
     /// BED_MESH_OUTPUT
     // BedMesh.cmd_BED_MESH_OUTPUT
     pub fn cmd_bed_mesh_output(&mut self, gcmd: &mut GCodeCommand) -> CResult {

@@ -916,6 +916,7 @@ impl Host {
             let line = lines.pop().unwrap();
             let next_file_position = self.vsd().file_position + line.len() as i128 + 1;
             self.vsd().next_file_position = next_file_position;
+            super::ad5x_resume::before_line(self, &line);
             let r = self.run_script(&line);
             if let Err(e) = r {
                 if is_internal(&e) {
@@ -927,14 +928,17 @@ impl Host {
                 let script = super::pkg_j::render(self, "virtual_sdcard:on_error_gcode", &oeg, super::pkg_j::Ctx::Plain);
                 match script {
                     Ok(s) => {
-                        if let Err(e) = self.run_script(&s) {
-                            super::pkg_j::log_exception("virtual_sdcard on_error", &e.0);
+                        super::ad5x_resume::before_line(self, &s);
+                        match self.run_script(&s) {
+                            Ok(_) => super::ad5x_resume::after_line(self),
+                            Err(e) => super::pkg_j::log_exception("virtual_sdcard on_error", &e.0),
                         }
                     }
                     Err(e) => super::pkg_j::log_exception("virtual_sdcard on_error", &e.0),
                 }
                 break;
             }
+            super::ad5x_resume::after_line(self);
             self.vsd().cmd_from_sd = false;
             let nfp = self.vsd().next_file_position;
             self.vsd().file_position = nfp;

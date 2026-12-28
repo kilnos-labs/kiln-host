@@ -67,6 +67,7 @@ const NAMES: &[(&str, &str)] = &[
     ("_connect", "klippy:Printer._connect"),
     ("_get_clock_event", "clocksync:ClockSync._get_clock_event"),
     ("_flush_handler", "extras.motion_queuing:PrinterMotionQueuing._flush_handler"),
+    ("_bed_tick", "extras.ad5x_setup:AD5XSetup._bed_tick [ad5x_setup]"),
     ("generate_stats", "extras.statistics:PrinterStats.generate_stats"),
     ("check_event", "extras.verify_heater:HeaterCheck.check_event"),
     ("timeout_handler", "extras.idle_timeout:IdleTimeout.timeout_handler"),
@@ -108,6 +109,8 @@ const NAMES: &[(&str, &str)] = &[
     ("_next_root_update", "extras.ad5x_plugins:AD5XPlugins._next_root_update"),
     // stage 7 R (l21-resume)
     ("_tick", "extras.ad5x_resume:Ad5xResume._tick"),
+    ("_release", "extras.ad5x_resume:Ad5xResume._release"),
+    ("_watch_down", "extras.ad5x_resume:Ad5xResume._watch_down"),
     // the oracle's test module [edge_hooks] (l16-weight-errors)
     ("_stats", "extras.edge_hooks:EdgeHooks._stats"),
     // stage 7 accelerometer: the batch timer, an API request's callback

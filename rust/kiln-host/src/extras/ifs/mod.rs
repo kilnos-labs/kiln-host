@@ -39,6 +39,7 @@ pub mod serial;
 pub mod state;
 pub mod status;
 pub mod stock;
+pub mod strand;
 pub mod tune;
 
 pub use self::mcu::McuBackend;
@@ -238,6 +239,9 @@ pub fn load_config(p: &mut Printer, config: &ConfigWrapper) -> kiln_config::Resu
     load::on(p, "klippy:ready", |h, _| {
         handle_ready(h);
         Ok(())
+    });
+    load::on(p, "gcode:request_restart", |h, _| {
+        strand::request_restart(h).map_err(|e| kiln_config::Error::internal("Exception", e.0))
     });
     Ok(o)
 }
@@ -486,7 +490,9 @@ fn status_event(h: &mut Host, eventtime: f64) -> f64 {
             if !ifs(h).is_mcu_mode {
                 backend(h).poll_counts(h)?;
             }
-            Ok(ifs(h).adopt_pending)
+            let adopt = ifs(h).adopt_pending;
+            strand::watch_loaded_end(h, eventtime);
+            Ok(adopt)
         });
         let adopt = match r {
             Err(e) if e.not_ported => {
@@ -501,18 +507,11 @@ fn status_event(h: &mut Host, eventtime: f64) -> f64 {
             }
             Ok(a) => a,
         };
-        if adopt && !h.gcode_mutex.test() {
-            // Its save under the G-code mutex (_background_save, Kiln
-            // 63c57ff3), taken before self.mutex as a command takes them; a
-            // command running now: the next poll adopts
-            h.gcode_mutex_lock();
-            let r = adopt_after_poll(h);
-            h.gcode_mutex_unlock();
-            match r {
-                Err(e) if e.not_ported => skip_not_ported(h, &e.msg),
-                Err(e) => exit_in_callback("_status_event", &e.msg),
-                Ok(()) => {}
-            }
+        if adopt {
+            strand::poll_save(h, "_status_event", adopt_after_poll);
+        }
+        if ifs(h).end_value() != ifs(h).saved_end {
+            strand::poll_save(h, "_status_event", strand::save_loaded_end);
         }
         check_loaded_gone(h, eventtime);
         prefeed_inserted(h, eventtime);
@@ -525,15 +524,18 @@ fn status_event(h: &mut Host, eventtime: f64) -> f64 {
     if auto_refill && h.ifs_in_print() {
         return eventtime + kiln_motion::py::min2(si, rp);
     }
+    if ifs(h).end_since.is_some() {
+        return eventtime + kiln_motion::py::min2(si, model::LOADED_END_POLL);
+    }
     eventtime + si
 }
 
 // IFS._adopt_after_poll
 #[optimize(size)]
-fn adopt_after_poll(h: &mut Host) -> Result<(), IfsError> {
+fn adopt_after_poll(h: &mut Host) -> CResult {
     with_mutex(h, |h| {
         if ifs(h).adopt_pending && !ifs(h).busy {
-            adopt_loaded(h)?;
+            return adopt_loaded(h);
         }
         Ok(())
     })
@@ -543,11 +545,22 @@ fn adopt_after_poll(h: &mut Host) -> Result<(), IfsError> {
 // loaded: the selected lane with a spool in it, the head sensor seeing
 // filament, recorded as a guess
 #[optimize(size)]
-fn adopt_loaded(h: &mut Host) -> Result<(), IfsError> {
+fn adopt_loaded(h: &mut Host) -> CResult {
+    if ifs(h).channel == 0 {
+        let now = h.monotonic();
+        if refill::await_head(h, now) {
+            // without a report the sensor reads as filament
+            return Ok(());
+        }
+    }
     let s = ifs(h);
     s.adopt_pending = false;
     let chan = s.st("chan").unwrap_or(0) as i64;
     if s.channel != 0 || chan == 0 {
+        return Ok(());
+    }
+    if s.strand_open != 0 {
+        // _settle_strand_open knows better
         return Ok(());
     }
     if s.find_open || s.tube_blocked {
@@ -563,13 +576,15 @@ fn adopt_loaded(h: &mut Host) -> Result<(), IfsError> {
             log::info(&format!("ifs: no lane adopted at startup: {}", e.msg));
             return Ok(());
         }
-        r => r?,
+        Err(e) => {
+            skip_not_ported(h, &e.msg);
+            return Ok(());
+        }
+        Ok(head) => head,
     };
     if head == Some(true) {
         log::info(&format!("ifs: adopted channel {chan} (filament at the toolhead at startup)"));
-        if let Err(e) = h.ifs_set_channel(chan, "adopted") {
-            exit_in_callback("_adopt_loaded", &e.0);
-        }
+        h.ifs_set_channel(chan, "adopted")?;
         h.respond_info(
             &format!(
                 "IFS: slot {chan} recorded as loaded, a guess: filament at the toolhead at startup and the IFS points at slot {chan}. Its first unload checks it; IFS_FIND_HEAD_SLOT finds the slot for sure"
@@ -1023,7 +1038,7 @@ mod mapping_tests {
     use super::*;
     use crate::printer::{LiveStart, StartConfig, StartError};
 
-    #[test]
+    #[test] #[optimize(size)]
     fn explicit_map_survives_the_first_status_read_of_a_print() {
         let dir = std::env::temp_dir().join(format!("kiln-ifs-explicit-map-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

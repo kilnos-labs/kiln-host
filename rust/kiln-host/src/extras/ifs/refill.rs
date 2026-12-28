@@ -63,7 +63,7 @@ fn loaded_gone(h: &mut Host, eventtime: f64) -> bool {
 // first report, at most until head_due. Not without a sensor or without
 // status polls, which decide later
 #[optimize(size)]
-fn await_head(h: &mut Host, eventtime: f64) -> bool {
+pub fn await_head(h: &mut Host, eventtime: f64) -> bool {
     let s = ifs(h);
     let (ready, due) = (s.is_ready, s.head_due);
     let Some(name) = s.cfg.head_sensor.clone().filter(|_| s.cfg.status_interval != 0.) else {
@@ -173,9 +173,14 @@ pub fn prefeed_inserted(h: &mut Host, eventtime: f64) {
     if chans.is_empty() {
         return;
     }
+    let loaded = s.channel;
+    if loaded == 0 && await_head(h, eventtime) {
+        // Just started, nothing loaded: a feed now wouldn't see its strand
+        // arrive
+        return;
+    }
     // New filament in the loaded slot with the toolhead empty: the old was
     // pulled out by hand, so this one is fed like any other
-    let loaded = s.channel;
     if chans.contains(&loaded) && await_head(h, eventtime) {
         // Not acknowledged yet: a later poll decides. The other slots don't
         // wait
@@ -185,6 +190,15 @@ pub fn prefeed_inserted(h: &mut Host, eventtime: f64) {
         }
     }
     let gone = chans.contains(&loaded) && loaded_gone(h, eventtime);
+    let left = ifs(h).tube_left;
+    if left != 0 {
+        // A strand may be in every other slot's way: only its own slot is
+        // fed (new filament there: it was pulled out)
+        if !chans.contains(&left) || (left == loaded && !gone) {
+            return;
+        }
+        chans = vec![left];
+    }
     let why = format!("new filament in slot {loaded}, the toolhead is empty");
     if !ifs(h).is_mcu_mode {
         if gone {
@@ -217,8 +231,30 @@ pub fn prefeed_inserted(h: &mut Host, eventtime: f64) {
 
 /// The toolhead runout helper's index (filament_switch_sensor toolhead)
 #[optimize(size)]
-fn toolhead_runout(h: &Host) -> Option<usize> {
+pub(super) fn toolhead_runout(h: &Host) -> Option<usize> {
     h.pkg_e.filament_sensors.iter().position(|s| s.alias == "filament_switch_sensor toolhead")
+}
+
+// IFS._head_empty: the toolhead is empty for certain: its sensor and that
+// sensor's runout poll both say so, and the user didn't switch it off
+// (_runout_off does for a moment)
+#[optimize(size)]
+pub fn head_empty(h: &mut Host) -> bool {
+    match prim::head_state(h) {
+        Ok(Some(false)) => {}
+        Err(e) if e.not_ported => {
+            skip_not_ported(h, &e.msg);
+            return false;
+        }
+        _ => return false,
+    }
+    let Some(i) = toolhead_runout(h) else {
+        return true;
+    };
+    let s = ifs(h);
+    let held = s.runout_holds != 0 || s.runout_timer.is_some();
+    let r = &h.pkg_e.filament_sensors[i].runout_helper;
+    !r.filament_present && (r.sensor_enabled != 0 || held)
 }
 
 // IFS._runout_off: MCU mode (always: both modes) switches the toolhead
@@ -295,6 +331,7 @@ fn escaped(h: &mut Host, e: &OpError) {
 fn prefeed_channels(h: &mut Host, chans: &[i64]) {
     let s = ifs(h);
     s.busy = true;
+    s.tube_left = 0;
     s.stop_requested = false;
     s.operation = "prefeed".into();
     let restore = runout_off(h, false);
@@ -385,8 +422,9 @@ pub fn prefeed_channel(h: &mut Host, chan: i64) -> Result<(), OpError> {
     };
     let cmd = ifs(h).feed_cmd(chan, pl, ps);
     serial::command(h, &cmd)?;
-    let mut reached = false;
-    let end = h.monotonic() + lt;
+    let (mut reached, mut fed) = (false, 0.);
+    let start = h.monotonic();
+    let end = start + lt;
     loop {
         prim::check_stop(h, &what)?;
         backend(h).query_status(h)?;
@@ -396,6 +434,7 @@ pub fn prefeed_channel(h: &mut Host, chan: i64) -> Result<(), OpError> {
         };
         if use_head && prim::head_has_filament(h)? == Some(true) {
             reached = true;
+            fed = (h.monotonic() - start) * ps / 60.;
             break;
         }
         if state == STATE_FAULT as i128 {
@@ -414,9 +453,12 @@ pub fn prefeed_channel(h: &mut Host, chan: i64) -> Result<(), OpError> {
     prim::wait_ready(h, st, &what)?;
     if reached && pb != 0. {
         prim::track(h, Some("unloading"), Some("unloading"), Some(chan));
-        let cmd = ifs(h).retract_cmd(chan, pb, ps);
-        serial::command(h, &cmd)?;
-        prim::wait_ready(h, ut, &what)?;
+        super::strand::prefeed_back(h, chan, fed, |h, length| {
+            let cmd = ifs(h).retract_cmd(chan, length, ps);
+            serial::command(h, &cmd)?;
+            prim::wait_ready(h, ut, &what)?;
+            Ok(())
+        })?;
     }
     prim::clear_inserted(h, chan)?;
     prim::release(h, chan)
@@ -445,7 +487,7 @@ fn prefeed_channel_mcu(h: &mut Host, chan: i64, use_head: bool, what: &str) -> R
         if reached { "at the toolhead sensor" } else { "the toolhead sensor didn't see it" }
     ));
     if reached && pb != 0. {
-        prim::unload_start(h, chan, pb, ps, None, false)?;
+        super::strand::prefeed_back(h, chan, fed, |h, length| prim::unload_start(h, chan, length, ps, None, false))?;
     }
     prim::clear_inserted(h, chan)?;
     prim::release(h, chan)
@@ -558,7 +600,10 @@ fn refill_swap(h: &mut Host, old: i64, new: i64) {
 // else the print stays paused
 #[optimize(size)]
 pub fn cmd_runout(h: &mut Host, _gcmd: &mut GCodeCommand) -> CResult {
-    let Some((old, mut new)) = ifs(h).refill_pending.take() else { return Ok(()) };
+    let Some((old, mut new)) = ifs(h).refill_pending.take() else {
+        super::strand::say_runout(h);
+        return Ok(());
+    };
     let s = ifs(h);
     let present = s.present();
     let mut why: Option<String> = if !s.auto_refill {

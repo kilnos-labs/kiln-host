@@ -85,6 +85,12 @@ pub(super) fn set_channel(h: &mut Host, chan: i64) -> Result<(), OpError> {
     h.ifs_set_channel(chan, "kiln").map_err(OpError::Gcode)
 }
 
+/// self._set_channel(chan, moved=moved) inside an operation
+#[optimize(size)]
+pub(super) fn set_channel_moved(h: &mut Host, chan: i64, moved: bool) -> Result<(), OpError> {
+    h.ifs_set_channel_moved(chan, "kiln", moved).map_err(OpError::Gcode)
+}
+
 #[optimize(size)]
 pub(super) fn wait_moves(h: &mut Host) {
     kiln_motion::toolhead::wait_moves(h);
@@ -92,7 +98,7 @@ pub(super) fn wait_moves(h: &mut Host) {
 
 // IFS._homed: toolhead homed_axes has x, y and z
 #[optimize(size)]
-fn homed(h: &mut Host) -> bool {
+pub(super) fn homed(h: &mut Host) -> bool {
     let t = h.monotonic();
     let st = h.toolhead_status(t);
     let axes = match state::status_get(&st, "homed_axes") {
@@ -222,7 +228,7 @@ pub(super) fn with_heat(h: &mut Host, gcmd: &GCodeCommand, chans: &[i64], opts: 
     let restore = heat(h, gcmd, chans, None)?;
     ifs(h).unload_strand = 0;
     let r = match run::run(h, opts, |h| func(h).map_err(Fail::from)) {
-        Err(e) if !is_internal(&e) => match unload_left_in_tube(h) {
+        Err(e) if !is_internal(&e) => match unload_left_in_tube(h).and_then(|note| super::strand::drop_move(h).map(|()| note)) {
             Ok(note) if !note.is_empty() => Err(cerr(format!("{}; {note}", e.0))),
             Ok(_) => Err(e),
             Err(x) => Err(x),
@@ -263,27 +269,40 @@ fn unload_left_in_tube(h: &mut Host) -> Result<String, CommandError> {
     s.tube_slot = chan;
     h.ifs_save_variable("ifs_tube_blocked", &PyVal::Bool(true))?;
     log::info(&format!("ifs: unload of slot {chan} failed with the toolhead empty: tube blocked"));
-    Ok(format!(
-        "the toolhead sensor is clear now: slot {chan}'s strand may still sit in the tube above it. IFS_FIND_HEAD_SLOT SLOT={chan} pulls it back; pulled out by hand: IFS_SET_CHANNEL CHANNEL=0"
-    ))
+    let way = super::strand::tube_way_out(h, chan);
+    Ok(format!("the toolhead sensor is clear now: slot {chan}'s strand may still sit in the tube above it. {way}"))
 }
 
 // IFS._adopted_disproved: an unload of a slot only adopted at startup
 // left the toolhead full: nothing is recorded as loaded, the error says
-// why
+// why. Whether it was one
 #[optimize(size)]
-fn adopted_disproved(h: &mut Host, chan: i64, err: &mut IfsError) -> Result<(), OpError> {
+fn adopted_disproved(h: &mut Host, chan: i64, err: &mut IfsError) -> Result<bool, OpError> {
     let s = ifs(h);
     if s.channel != chan || s.channel_source != "adopted" {
-        return Ok(());
+        return Ok(false);
     }
     log::info(&format!("ifs: adopted channel {chan} is not in the toolhead (its unload left the sensor full): dropped"));
     h.ifs_set_channel(0, "kiln").map_err(OpError::Gcode)?;
-    err.msg = format!(
-        "{}; slot {chan} was only a guess from startup (the IFS pointed at it), and pulling it back did not clear the toolhead: the filament there is from another slot. Nothing is recorded as loaded now: IFS_FIND_HEAD_SLOT finds the slot, or IFS_SET_CHANNEL CHANNEL=n names it",
-        err.msg
+    let way = if h.ifs_print_holds_printer() { "pull it out at the toolhead by hand" } else { "IFS_FIND_HEAD_SLOT finds the slot" };
+    err.msg += &format!(
+        "; slot {chan} was only a guess from startup, and pulling it back did not clear the toolhead: the filament there is from another slot, or stuck. Nothing is recorded as loaded now: {way}, or IFS_SET_CHANNEL CHANNEL=n names it"
     );
-    Ok(())
+    Ok(true)
+}
+
+// IFS._name_way_out: an unload pulled a recorded lane and the toolhead
+// stayed full
+#[optimize(size)]
+fn name_way_out(h: &mut Host, chan: i64, err: &mut IfsError) {
+    let way = if h.ifs_print_holds_printer() {
+        "Pull it out at the toolhead by hand, then IFS_SET_CHANNEL CHANNEL=0"
+    } else {
+        "IFS_SET_CHANNEL CHANNEL=0, then IFS_FIND_HEAD_SLOT looks for its slot and unloads it; or pull it out at the toolhead by hand, then IFS_SET_CHANNEL CHANNEL=0"
+    };
+    err.msg += &format!(
+        "; the strand there is stuck, not cut, or not held by slot {chan} (its spool ran out, or the filament is another slot's). {way}"
+    );
 }
 
 // IFS._unload: select the slot, pull it back (the extruder retracting
@@ -314,10 +333,21 @@ pub(super) fn unload_len(h: &mut Host, chan: i64, length: Option<f64>) -> Result
         match prim::retract_until_clear(h, chan, length, speed, &what, mcu, true) {
             Ok(c) => cleared = c,
             Err(OpError::HeadNotClear(mut e)) => {
-                adopted_disproved(h, chan, &mut e)?;
+                if !adopted_disproved(h, chan, &mut e)? {
+                    name_way_out(h, chan, &mut e);
+                }
                 return Err(OpError::HeadNotClear(e));
             }
-            Err(e) => return Err(e),
+            Err(mut e) => {
+                if let OpError::Ifs(x) | OpError::SlotEmpty(x) | OpError::Fault(x) = &mut e
+                    && x.fault
+                    && !ifs(h).stop_requested
+                    && prim::head_known(h) == Some(true)
+                {
+                    name_way_out(h, chan, x);
+                }
+                return Err(e);
+            }
         }
     } else {
         prim::unload_start(h, chan, length, speed, None, mcu)?;
@@ -722,19 +752,23 @@ fn swap(h: &mut Host, old: i64, new: i64, a: SwapArgs) -> Result<(), OpError> {
     // Priming at the print needs the cut (cut_gcode takes the head back)
     let at_print = a.at_print && !a.purge && old != 0 && head != Some(false) && !purge_out;
     let mut compensation = 0.;
+    super::strand::pull_tube_left(h, new, head)?;
     if old != 0 && head == Some(false) {
         log::info(&format!("ifs: toolhead empty, skipping cut of channel {old}"));
-        set_channel(h, 0)?;
+        super::strand::note_move(h, 0, new)?;
+        set_channel_moved(h, 0, true)?;
     } else if purge_out {
         // Pushed out at the purge box instead: then the new slot loads
         // into the empty toolhead (no cut)
         purge_out_strand(h, old, new)?;
-        set_channel(h, 0)?;
+        super::strand::note_move(h, 0, new)?;
+        set_channel_moved(h, 0, true)?;
     } else if old != 0 {
         prim::track(h, Some("cutting"), Some("unloading"), Some(old));
         ensure_hot(h)?;
         // An abort during the heat wait ends it here
         prim::check_stop(h, "swap")?;
+        super::strand::note_move(h, old, new)?;
         // pre_cut_retract_length: the prime puts back what it took, a purge
         // covers it. Not when priming at the print (prime_at_print)
         if a.allow_pre_cut && !at_print && old != new {
@@ -750,7 +784,9 @@ fn swap(h: &mut Host, old: i64, new: i64, a: SwapArgs) -> Result<(), OpError> {
         wait_moves(h);
         unload(h, old)?;
         ifs(h).unload_strand = 0;
-        set_channel(h, 0)?;
+        set_channel_moved(h, 0, true)?;
+    } else if head == Some(false) {
+        super::strand::note_move(h, 0, new)?;
     }
     prim::select(h, new)?;
     let (ll, ls) = {
@@ -794,7 +830,7 @@ fn swap(h: &mut Host, old: i64, new: i64, a: SwapArgs) -> Result<(), OpError> {
             prim::push(h, new, None)?;
         }
         prim::release(h, new)?;
-        set_channel(h, new)?;
+        set_channel_moved(h, new, true)?;
         // The extruder purges (the IFS has let go)
         prim::track(h, Some("purging"), Some("loading"), Some(new));
         let fs = ifs(h).cfg.flush_speed;
@@ -810,17 +846,22 @@ fn swap(h: &mut Host, old: i64, new: i64, a: SwapArgs) -> Result<(), OpError> {
     Ok(())
 }
 
-// IFS._strand_left_free: a print's swap away from OLD while its slot
-// reads empty at the IFS (the caller checks the toolhead sensor sees
-// filament): the strand's end is past the IFS feeder
+// IFS._strand_left_free: OLD's strand can't be pulled back (the caller
+// checks the toolhead sensor sees filament): its end has left the IFS
+// feeder. Seen by the status poll (loaded_end), or, in a print, the slot
+// reads empty now
 #[optimize(size)]
 fn strand_left_free(h: &mut Host, old: i64) -> bool {
+    if old == ifs(h).loaded_end {
+        return true;
+    }
     h.ifs_in_print() && ifs(h).st("silk_state").is_some() && !ifs(h).present().contains(&old)
 }
 
 // IFS._purge_out: the rest of OLD's strand out through the nozzle at the
 // purge box, in purge_gcode rounds of flush_length, until the toolhead
-// sensor clears; at most the slot's tube plus PURGE_OUT_MARGIN
+// sensor clears; at most the slot's tube plus PURGE_OUT_MARGIN. NEW 0: an
+// unload
 #[optimize(size)]
 fn purge_out_strand(h: &mut Host, old: i64, new: i64) -> Result<f64, OpError> {
     let what = format!("purge out channel {old}");
@@ -832,7 +873,8 @@ fn purge_out_strand(h: &mut Host, old: i64, new: i64) -> Result<f64, OpError> {
         "ifs: slot {old} ran empty at the IFS with its strand in the toolhead: purging it out at the box (at most {} mm)",
         fmt(limit)
     ));
-    h.respond_info(&format!("IFS: slot {old} ran out at the IFS: purging the rest of its filament at the purge box before loading slot {new}"), true);
+    let before = if new != 0 { format!(" before loading slot {new}") } else { String::new() };
+    h.respond_info(&format!("IFS: slot {old} ran out at the IFS: purging the rest of its filament at the purge box{before}"), true);
     prim::track(h, Some("purging"), Some("unloading"), Some(old));
     let mut p = old_new(old, new);
     p.extend([("ROUND", Param::I(1)), ("ROUNDS", Param::I(2))]);
@@ -841,14 +883,38 @@ fn purge_out_strand(h: &mut Host, old: i64, new: i64) -> Result<f64, OpError> {
     ensure_hot(h)?;
     let mut done = 0.;
     let mut rnd = 0;
+    if ifs(h).end_loose {
+        // Up into the extruder first, with the new strand behind it: the gap
+        // between them, then as a load does
+        prim::select(h, old)?;
+        let (gap, pl) = (ifs(h).end_gap, ifs(h).cfg.push_length);
+        if gap > 0. {
+            prim::push(h, old, Some(gap))?;
+        }
+        prim::push(h, old, None)?;
+        prim::release(h, old)?;
+        ifs(h).end_loose = false;
+        done = pl;
+    }
     loop {
         prim::check_stop(h, &what)?;
         if done >= limit - 1e-6 {
             // The old slot stays loaded: no refill left armed on it
             super::refill::refill_disarm(h, &format!("purge-out of slot {old} failed"));
+            let mut way = "pull the filament out at the toolhead".to_string();
+            if ifs(h).present().contains(&old) {
+                // The slot has filament: its own strand is in the toolhead,
+                // and the record of an end is an old one
+                let s = ifs(h);
+                s.loaded_end = 0;
+                s.end_loose = false;
+                super::strand::save_loaded_end(h).map_err(OpError::Gcode)?;
+                way = format!("try again (slot {old} is then cut and pulled back as usual), or {way}");
+            }
+            let not_done = if new != 0 { format!("swap to slot {new}") } else { "unload".to_string() };
             return Err(IfsError::new(
                 format!(
-                    "{what}: {} mm pushed out at the purge box and the toolhead sensor still sees filament (the tube holds less): the strand is stuck or slot {old} is not empty. The swap to slot {new} is not done; pull the filament out at the toolhead",
+                    "{what}: {} mm pushed out at the purge box and the toolhead sensor still sees filament (the tube holds less): the strand is stuck or slot {old} is not empty. The {not_done} is not done; {way}",
                     fmt(done)
                 ),
                 false,
@@ -900,7 +966,7 @@ fn prime(h: &mut Host, old: i64, new: i64, at_print: bool, compensation: f64) ->
         prim::push(h, new, Some(insert_length))?;
     }
     prim::release(h, new)?;
-    set_channel(h, new)?;
+    set_channel_moved(h, new, true)?;
     prim::track(h, Some("priming"), Some("loading"), Some(new));
     template(h, if at_print { T_PRIME_AT_PRINT } else { T_PRIME }, old_new(old, new))?;
     wait_moves(h);
@@ -917,13 +983,21 @@ fn unload_toolhead(h: &mut Host, chan: i64) -> Result<(), OpError> {
     template(h, T_BEFORE, old_new(chan, 0))?;
     // A failure puts the fan, sensor and G-code state back (abort_gcode)
     ifs(h).swap_open = Some((chan, 0));
+    let mut cut = false;
     let r = (|| -> Result<(), OpError> {
-        if prim::head_has_filament(h)? == Some(false) {
+        let head = prim::head_has_filament(h)?;
+        super::strand::pull_tube_left(h, 0, head)?;
+        if head == Some(false) {
             log::info(&format!("ifs: toolhead empty, skipping cut of channel {chan}"));
+        } else if head == Some(true) && strand_left_free(h, chan) {
+            // Its end has left the feeder: out through the nozzle
+            purge_out_strand(h, chan, 0)?;
         } else {
             prim::track(h, Some("cutting"), Some("unloading"), Some(chan));
             ensure_hot(h)?;
             prim::check_stop(h, &format!("unload channel {chan}"))?;
+            super::strand::note_move(h, chan, 0)?;
+            cut = true;
             // The strand moves from the cut on (_unload_left_in_tube)
             ifs(h).unload_strand = chan;
             template(h, T_CUT, old_new(chan, 0))?;
@@ -949,7 +1023,7 @@ fn unload_toolhead(h: &mut Host, chan: i64) -> Result<(), OpError> {
         }
         return Err(err);
     }
-    set_channel(h, 0)?;
+    set_channel_moved(h, 0, cut)?;
     prim::release(h, chan)?;
     template(h, T_AFTER, old_new(chan, 0))?;
     ifs(h).swap_open = None;
@@ -975,6 +1049,10 @@ fn eject(h: &mut Host, chan: i64) -> Result<(), OpError> {
     };
     prim::unload_start(h, chan, el, es, Some(et), false)?;
     prim::wait_ready(h, et, &format!("eject channel {chan}"))?;
+    let s = ifs(h);
+    if chan == s.tube_left {
+        s.tube_left = 0;
+    }
     prim::release(h, chan)
 }
 
@@ -984,25 +1062,45 @@ fn eject(h: &mut Host, chan: i64) -> Result<(), OpError> {
 pub(super) fn tool_change(h: &mut Host, gcmd: &GCodeCommand, new: i64) -> CResult {
     ifs(h).changing = true;
     let r = tool_change_run(h, gcmd, new);
+    let r = match r {
+        Err(e) if !is_internal(&e) && ifs(h).resume_needs == new && super::strand::hand_in_print(h) => {
+            // Sent by hand and failed: the error stops no print, which
+            // would go on with nothing (or a cut strand) in the toolhead
+            h.send_pause_command();
+            h.run_script_from_command("PAUSE").and(Err(e))
+        }
+        r => r,
+    };
     // finally
     ifs(h).changing = false;
-    r
+    if r? {
+        super::strand::check_ran_dry(h, new)?;
+    }
+    Ok(())
 }
 
-// IFS._tool_change_run
+// IFS._tool_change_run: whether a swap ran
 #[optimize(size)]
-fn tool_change_run(h: &mut Host, gcmd: &GCodeCommand, new: i64) -> CResult {
+fn tool_change_run(h: &mut Host, gcmd: &GCodeCommand, new: i64) -> Result<bool, CommandError> {
+    super::strand::settle_strand_open(h)?;
     let old = ifs(h).channel;
     h.ifs_refuse_blocked()?;
     prim::refuse_no_head_mcu(h)?;
-    // A slot only adopted at startup is loaded again
-    if new == old && gcmd.get_int("FORCE", Some(Some(0)), Check::NONE)?.unwrap() == 0 && ifs(h).channel_source != "adopted" {
+    // A slot only adopted at startup is loaded again; so is one that ran
+    // out (the toolhead empty for certain), but not in the middle of a
+    // print, where the runout's pause is about to come
+    if new == old
+        && gcmd.get_int("FORCE", Some(Some(0)), Check::NONE)?.unwrap() == 0
+        && ifs(h).channel_source != "adopted"
+        && !ifs(h).end_loose
+        && !(super::refill::head_empty(h) && (ifs(h).print_empty || !h.ifs_in_print()))
+    {
         if h.ifs_in_print() {
             // The print's first tool is already in the nozzle
             ifs(h).first_swap_pending = false;
         }
         h.respond_info(&format!("IFS: channel {new} already loaded"), true);
-        return Ok(());
+        return Ok(false);
     }
     // Refuse an empty slot before anything moves
     let s = ifs(h);
@@ -1011,6 +1109,7 @@ fn tool_change_run(h: &mut Host, gcmd: &GCodeCommand, new: i64) -> CResult {
     }
     if let Some((pold, backup)) = ifs(h).refill_pending
         && pold == old
+        && old != new
     {
         // A tool change away from a slot that ran out at the IFS before
         // its end reached the toolhead: its tools go to the backup now and
@@ -1032,7 +1131,8 @@ fn tool_change_run(h: &mut Host, gcmd: &GCodeCommand, new: i64) -> CResult {
     let home = require_homed(h, gcmd)?;
     let opts = Opts { op: if old != 0 { "swap" } else { "load" }, target: new, home, ..Opts::default() };
     let a = SwapArgs { flush, rounds, purge, at_print, allow_pre_cut };
-    with_heat(h, gcmd, &[old, new], opts, move |h| swap(h, old, new, a))
+    with_heat(h, gcmd, &[old, new], opts, move |h| swap(h, old, new, a))?;
+    Ok(true)
 }
 
 // ---- G-code commands ----
@@ -1065,6 +1165,8 @@ fn cmd_swap(h: &mut Host, gcmd: &mut GCodeCommand, name: &str) -> CResult {
 // may be a guess)
 #[optimize(size)]
 fn cmd_unload(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
+    super::strand::refuse_printing(h, "IFS_UNLOAD")?;
+    super::strand::settle_strand_open(h)?;
     h.ifs_refuse_blocked()?;
     let loaded = ifs(h).channel;
     let slot = super::get_slot_or_0(h, gcmd, "SLOT", Some(loaded as i128))?;
@@ -1083,7 +1185,9 @@ fn cmd_unload(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
 #[optimize(size)]
 fn cmd_eject(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let slot = get_channel(h, gcmd, "SLOT")?;
+    super::strand::settle_strand_open(h)?;
     if slot == ifs(h).channel {
+        super::strand::refuse_printing(h, "IFS_EJECT")?;
         let home = require_homed(h, gcmd)?;
         let opts = Opts { op: "eject", target: slot, home, ..Opts::default() };
         return with_heat(h, gcmd, &[slot], opts, move |h| {
@@ -1106,6 +1210,7 @@ fn cmd_eject(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
 fn cmd_prefeed(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let chan = get_channel(h, gcmd, "CHANNEL")?;
     h.ifs_refuse_blocked()?;
+    super::strand::refuse_tube_left(h, chan)?;
     if chan == ifs(h).channel {
         return Err(cerr(format!("IFS_PREFEED: channel {chan} is loaded in the toolhead")));
     }
