@@ -162,6 +162,8 @@ pub(super) trait SelectLink {
     fn wait(&mut self, what: &str, after_reset: bool) -> Result<(), OpError>;
     /// logging.info(msg)
     fn info(&mut self, msg: &str);
+    /// self.gcode.respond_info(msg)
+    fn respond(&mut self, msg: &str);
 }
 
 impl SelectLink for Host {
@@ -186,10 +188,15 @@ impl SelectLink for Host {
     fn info(&mut self, msg: &str) {
         log::info(msg);
     }
+    #[optimize(size)]
+    fn respond(&mut self, msg: &str) {
+        self.respond_info(msg, true);
+    }
 }
 
-// IFS._select (serial): a select that faults gets F15 and one more try
-// (the selector only moves, nothing is fed); a second fault is the error
+// IFS._select (serial): a select that faults gets F15 and one more try, with
+// a console line (the selector only moves, nothing is fed); a second fault is
+// the error
 #[optimize(size)]
 pub(super) fn select_on<L: SelectLink>(l: &mut L, chan: i64) -> Result<(), OpError> {
     l.track(chan);
@@ -198,6 +205,9 @@ pub(super) fn select_on<L: SelectLink>(l: &mut L, chan: i64) -> Result<(), OpErr
     match l.wait(&what, false) {
         Err(OpError::Fault(e)) => {
             l.info(&format!("ifs: {}, F15 and one more try", e.msg));
+            l.respond(&format!(
+                "IFS: selecting slot {chan} failed (IFS fault, state {STATE_FAULT}); resetting the IFS and trying again (1 of 1)"
+            ));
             l.request(fcode::RESET)?;
             l.wait(&what, true)?;
             l.track(chan);
@@ -481,6 +491,10 @@ mod tests {
         fn info(&mut self, msg: &str) {
             self.log.push(format!("info {msg}"));
         }
+        #[optimize(size)]
+        fn respond(&mut self, msg: &str) {
+            self.log.push(format!("respond {msg}"));
+        }
     }
 
     #[optimize(size)]
@@ -515,6 +529,7 @@ mod tests {
                 "command F24 C2",
                 "wait select channel 2 false",
                 "info ifs: select channel 2: IFS fault on slot 2 (stall 2), F15 and one more try",
+                "respond IFS: selecting slot 2 failed (IFS fault, state 127); resetting the IFS and trying again (1 of 1)",
                 "request F15",
                 "wait select channel 2 true",
                 "track 2",
@@ -528,6 +543,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(log.iter().filter(|l| *l == "command F24 C2").count(), 2);
+        assert_eq!(log.iter().filter(|l| l.starts_with("respond ")).count(), 1);
         let timeout = || Err(OpError::Ifs(IfsError::new("select channel 2 timed out (state 1, stall 0)", true)));
         let (r, log) = select_with(vec![timeout()]);
         assert!(matches!(r, Err(OpError::Ifs(_))));

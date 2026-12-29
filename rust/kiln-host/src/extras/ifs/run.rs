@@ -264,7 +264,8 @@ pub(super) fn set_channel_clears(need: i64, chan: i64, source: &str) -> bool {
 }
 
 /// cmd_RESUME_CHECK's first two tests, before FORCE= is read: no failed
-/// colour change; its slot loaded (cleared, why); RESUME waits for it
+/// colour change; its slot loaded (cleared, why); RESUME waits for it (also
+/// for the same slot when its strand is maybe cut)
 #[derive(Debug, PartialEq)]
 pub(super) enum Check0 {
     Pass,
@@ -273,10 +274,10 @@ pub(super) enum Check0 {
 }
 
 #[optimize(size)]
-pub(super) fn resume_check0(need: i64, channel: i64) -> Check0 {
+pub(super) fn resume_check0(need: i64, channel: i64, cut: bool) -> Check0 {
     if need == 0 {
         Check0::Pass
-    } else if channel == need {
+    } else if channel == need && !cut {
         Check0::Loaded(format!("slot {need} is loaded"))
     } else {
         Check0::Waits(need)
@@ -302,7 +303,7 @@ pub(super) fn resume_refusal(need: i64, channel: i64) -> String {
 #[optimize(size)]
 pub fn cmd_resume_check(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let channel = ifs(h).channel;
-    let need = match resume_check0(ifs(h).resume_needs, channel) {
+    let need = match resume_check0(ifs(h).resume_needs, channel, !ifs(h).cut_source.is_empty()) {
         Check0::Pass => return resume_check_head(h, gcmd),
         Check0::Loaded(why) => {
             resume_clear(h, &why);
@@ -313,6 +314,7 @@ pub fn cmd_resume_check(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let check = Check { minval: Some(Num::I(0)), maxval: Some(Num::I(1)), ..Check::NONE };
     if gcmd.get_int("FORCE", Some(Some(0)), check)?.unwrap() != 0 {
         resume_clear(h, "RESUME FORCE=1");
+        super::strand::trust_strand(h)?;
         h.respond_info(&format!("IFS: resuming with FORCE=1, although slot {need} is not loaded"), true);
         return Ok(());
     }
@@ -320,24 +322,41 @@ pub fn cmd_resume_check(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
 }
 
 // IFS._resume_check_head: a paused print whose toolhead is empty for
-// certain (a runout) would go on without filament. Not homed: nothing is
-// printed yet, and the screen's Load would refuse too
+// certain (a runout), or whose strand is maybe cut (an unload in the pause
+// failed), would go on without filament. Not homed: nothing is printed yet,
+// and the screen's Load would refuse too
 #[optimize(size)]
 fn resume_check_head(h: &mut Host, gcmd: &GCodeCommand) -> CResult {
     if ifs(h).refill_busy
         || !h.pause.as_ref().is_some_and(|p| p.is_paused)
         || !h.ifs_print_holds_printer()
         || !super::ops::homed(h)
-        || !(ifs(h).end_loose || super::refill::head_empty(h))
+        || !(ifs(h).end_loose || super::refill::head_empty(h) || !ifs(h).cut_source.is_empty())
     {
         return Ok(());
     }
+    let cut = !(ifs(h).end_loose || super::refill::head_empty(h));
+    let channel = ifs(h).channel;
     let check = Check { minval: Some(Num::I(0)), maxval: Some(Num::I(1)), ..Check::NONE };
     if gcmd.get_int("FORCE", Some(Some(0)), check)?.unwrap() != 0 {
-        h.respond_info("IFS: resuming with FORCE=1, although the toolhead has no filament", true);
+        super::strand::trust_strand(h)?;
+        let msg = if cut {
+            format!("IFS: resuming with FORCE=1, although slot {channel}'s filament may be cut")
+        } else {
+            "IFS: resuming with FORCE=1, although the toolhead has no filament".to_string()
+        };
+        h.respond_info(&msg, true);
         return Ok(());
     }
-    Err(cerr(no_filament_refusal(ifs(h).channel)))
+    Err(cerr(if cut { maybe_cut_refusal(channel) } else { no_filament_refusal(channel) }))
+}
+
+/// _resume_check_head's refusal for a strand that is maybe cut
+#[optimize(size)]
+fn maybe_cut_refusal(channel: i64) -> String {
+    format!(
+        "RESUME refused: the unload of slot {channel} failed, its filament may be cut and not reach the nozzle. Load it again first (IFS_LOAD SLOT={channel}), then RESUME. To resume anyway: RESUME FORCE=1"
+    )
 }
 
 /// _resume_check_head's refusal
@@ -452,10 +471,17 @@ mod tests {
     #[test]
     #[optimize(size)]
     fn resume_check_as_python() {
-        assert_eq!(resume_check0(0, 4), Check0::Pass);
-        assert_eq!(resume_check0(3, 3), Check0::Loaded("slot 3 is loaded".into()));
-        assert_eq!(resume_check0(3, 4), Check0::Waits(3));
-        assert_eq!(resume_check0(3, 0), Check0::Waits(3));
+        assert_eq!(resume_check0(0, 4, false), Check0::Pass);
+        assert_eq!(resume_check0(0, 4, true), Check0::Pass);
+        assert_eq!(resume_check0(3, 3, false), Check0::Loaded("slot 3 is loaded".into()));
+        // slot 3 cut, its load again not done
+        assert_eq!(resume_check0(3, 3, true), Check0::Waits(3));
+        assert_eq!(resume_check0(3, 4, false), Check0::Waits(3));
+        assert_eq!(resume_check0(3, 0, false), Check0::Waits(3));
+        assert_eq!(
+            maybe_cut_refusal(3),
+            "RESUME refused: the unload of slot 3 failed, its filament may be cut and not reach the nozzle. Load it again first (IFS_LOAD SLOT=3), then RESUME. To resume anyway: RESUME FORCE=1"
+        );
         assert_eq!(
             resume_refusal(3, 4),
             "RESUME refused: the colour change to slot 3 failed, and slot 4 is still recorded in the toolhead, maybe already cut. Load slot 3 first (IFS_LOAD SLOT=3), then RESUME. To resume anyway: RESUME FORCE=1"

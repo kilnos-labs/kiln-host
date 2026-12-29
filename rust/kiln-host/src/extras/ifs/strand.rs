@@ -102,6 +102,54 @@ pub fn drop_move(h: &mut Host) -> CResult {
     }
 }
 
+// IFS._note_maybe_cut: the unload of slot chan failed from its cut on, and
+// the toolhead still has filament: a cut strand doesn't reach the nozzle.
+// "adopted" (loaded again by a print's start or a load), and the unload stays
+// saved as under way, for the next start
+#[optimize(size)]
+pub fn note_maybe_cut(h: &mut Host, chan: i64) -> CResult {
+    let s = ifs(h);
+    if s.cut_source.is_empty() {
+        s.cut_source = s.channel_source.clone();
+    }
+    s.channel_source = "adopted".into();
+    log::info(&format!("ifs: the unload of slot {chan} failed with filament at the toolhead: maybe cut"));
+    if h.printer.in_shutdown_state {
+        return Ok(());
+    }
+    match save_maybe_cut(h, chan) {
+        Err(OpError::Gcode(e)) if !is_internal(&e) => {
+            log::info(&format!("ifs: slot {chan} maybe cut, not saved: {}", e.0));
+            Ok(())
+        }
+        Err(OpError::Gcode(e)) => Err(e),
+        // (only SAVE_VARIABLE runs)
+        Err(e) => Err(cerr(ops::op_text(&e))),
+        Ok(()) => Ok(()),
+    }
+}
+
+#[optimize(size)]
+fn save_maybe_cut(h: &mut Host, chan: i64) -> Result<(), OpError> {
+    let adopted = Some("adopted".to_string());
+    if ifs(h).saved_source != adopted {
+        h.ifs_save_variable("ifs_loaded_source", &PyVal::opt_str(&adopted)).map_err(OpError::Gcode)?;
+        ifs(h).saved_source = adopted;
+    }
+    note_move(h, chan, 0)
+}
+
+// IFS._trust_strand: RESUME FORCE=1: the user says the strand that is maybe
+// cut reaches the nozzle. The next print still loads it again
+#[optimize(size)]
+pub fn trust_strand(h: &mut Host) -> CResult {
+    if ifs(h).cut_source.is_empty() {
+        return Ok(());
+    }
+    ifs(h).cut_source.clear();
+    drop_move(h)
+}
+
 // IFS._settle_strand_open: the strand the last session left moving, once
 // the toolhead sensor has reported (the caller holds the G-code mutex)
 #[optimize(size)]

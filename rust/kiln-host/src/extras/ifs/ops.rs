@@ -229,7 +229,13 @@ pub(super) fn with_heat(h: &mut Host, gcmd: &GCodeCommand, chans: &[i64], opts: 
     let restore = heat(h, gcmd, chans, None)?;
     ifs(h).unload_strand = 0;
     let r = match run::run(h, opts, |h| func(h).map_err(Fail::from)) {
-        Err(e) if !is_internal(&e) => match unload_left_in_tube(h).and_then(|note| super::strand::drop_move(h).map(|()| note)) {
+        Err(e) if !is_internal(&e) => match unload_left_in_tube(h).and_then(|note| {
+            // (a strand that is maybe cut: its unload stays saved)
+            if ifs(h).cut_source.is_empty() {
+                super::strand::drop_move(h)?;
+            }
+            Ok(note)
+        }) {
             Ok(note) if !note.is_empty() => Err(cerr(format!("{}; {note}", e.0))),
             Ok(_) => Err(e),
             Err(x) => Err(x),
@@ -245,7 +251,8 @@ pub(super) fn with_heat(h: &mut Host, gcmd: &GCodeCommand, chans: &[i64], opts: 
 
 // IFS._unload_left_in_tube: after a failed or stopped unload with the
 // toolhead sensor now clear, the slot's strand may sit in the tube: the
-// tube is blocked. The note for the error ("" none)
+// tube is blocked. Still full (or no sensor): the slot stays recorded, as
+// maybe cut. The note for the error ("" none)
 #[optimize(size)]
 fn unload_left_in_tube(h: &mut Host) -> Result<String, CommandError> {
     let chan = std::mem::take(&mut ifs(h).unload_strand);
@@ -261,7 +268,10 @@ fn unload_left_in_tube(h: &mut Host) -> Result<String, CommandError> {
     }
     match prim::head_state(h) {
         Ok(Some(false)) => {}
-        Ok(_) => return Ok(String::new()),
+        Ok(_) => {
+            super::strand::note_maybe_cut(h, chan)?;
+            return Ok(String::new());
+        }
         Err(e) => return Err(cerr(e.msg)),
     }
     h.ifs_set_channel(0, "kiln")?;
@@ -276,11 +286,12 @@ fn unload_left_in_tube(h: &mut Host) -> Result<String, CommandError> {
 
 // IFS._adopted_disproved: an unload of a slot only adopted at startup
 // left the toolhead full: nothing is recorded as loaded, the error says
-// why. Whether it was one
+// why. Whether it was one (a slot whose unload has failed before isn't:
+// cut_source)
 #[optimize(size)]
 fn adopted_disproved(h: &mut Host, chan: i64, err: &mut IfsError) -> Result<bool, OpError> {
     let s = ifs(h);
-    if s.channel != chan || s.channel_source != "adopted" {
+    if s.channel != chan || s.channel_source != "adopted" || !matches!(s.cut_source.as_str(), "" | "adopted") {
         return Ok(false);
     }
     log::info(&format!("ifs: adopted channel {chan} is not in the toolhead (its unload left the sensor full): dropped"));

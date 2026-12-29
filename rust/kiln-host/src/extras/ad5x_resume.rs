@@ -46,7 +46,7 @@ use kiln_motion::CommandError;
 use crate::load;
 use crate::printer::Host;
 use crate::pyval::{self, PyExc, PyVal};
-use crate::webhooks::request::dict_get_str;
+use crate::webhooks::request::{dict_get_str, dict_set};
 
 const FORMAT: i128 = 1;
 /// A new layer: the G-code Z of a line that prints differs this much (mm)
@@ -68,6 +68,10 @@ const Z_MOVED: f64 = 0.05;
 const Z_MOVED_PRINT: f64 = 1.;
 /// The nozzle up at rest this far (mm) from the Z on file: written again
 const Z_SAME: f64 = 0.02;
+/// A Z offset lowered in a pause by more than this (mm) isn't resumed with:
+/// moves of up to `interval` seconds are printed again, and the nozzle would
+/// press into them by as much
+const STEP_KEPT: f64 = 0.1;
 const LIFT_MOVED: &str = "the nozzle was being lifted or lowered when it stopped";
 const PAUSE_MOVED: &str = "Z moved after the print was paused";
 const RESUME_MOVED: &str = "it was being continued and the nozzle was on its way up or down";
@@ -76,7 +80,7 @@ const XY_OFF: f64 = 5.;
 /// How long a resume waits for that to be on the eMMC before Z moves (s)
 const WRITE_WAIT: f64 = 2.;
 
-pub const COMMANDS: [&str; 6] = ["RESUME_INTERRUPTED", "CLEAR_INTERRUPTED", "_KILN_RESUME_SELECT", "_KILN_RESUME_MESH", "_KILN_RESUME_Y_BACKOFF", "_KILN_RESUME_Z"];
+pub const COMMANDS: [&str; 7] = ["RESUME_INTERRUPTED", "CLEAR_INTERRUPTED", "_KILN_RESUME_SELECT", "_KILN_RESUME_MESH", "_KILN_RESUME_Y_BACKOFF", "_KILN_RESUME_Z", "_KILN_Z_STEP_SET"];
 
 /// Ad5xResume._mark's list: the print time at which the moves queued so far
 /// end, once Klipper has planned them
@@ -130,6 +134,12 @@ pub struct Ad5xResume {
     pub looking: bool,
     /// in a pause at rest, on_file with its Z: the layer's state
     pub paused: Option<PyVal>,
+    /// (Z offset, the saved one) at the file's last line: from there on a
+    /// pause's steps count (in the state: "before_pause")
+    pub line_offset: Option<(f64, PyVal)>,
+    /// [step, the saved Z offset before it]: a pause's step this print was
+    /// continued without, until the user sets it again
+    pub left_out: Option<PyVal>,
     /// the state whose tool map comes back
     pub map_due: Option<PyVal>,
     pub release_timer: Option<Timer<Host>>,
@@ -370,6 +380,8 @@ pub fn load_config(p: &mut Printer, config: &ConfigWrapper) -> kiln_config::Resu
             ready: None,
             looking: false,
             paused: None,
+            line_offset: None,
+            left_out: None,
             map_due: None,
             release_timer: None,
             lift_timer: None,
@@ -542,6 +554,16 @@ pub fn check_state(st: &PyVal) -> R<Option<String>> {
         };
         if !ok {
             return why("bad pressure_advance");
+        }
+    }
+    for key in ["before_pause", "left_out"] {
+        let ok = match get(key) {
+            PyVal::None => true,
+            PyVal::List(l) => l.len() == 2 && finite_num(&l[0])? && (matches!(l[1], PyVal::None) || finite_num(&l[1])?),
+            _ => false,
+        };
+        if !ok {
+            return why("bad Z offset step");
         }
     }
     let mesh = get("mesh");
@@ -1247,6 +1269,7 @@ fn remove(h: &mut Host) {
     r.lifted = None;
     r.paused = None;
     r.map_due = None;
+    r.left_out = None;
     r.lifting = false;
     let path = r.state_file.clone();
     if crate::live::replay::active() {
@@ -1655,6 +1678,12 @@ pub fn after_line(h: &mut Host) {
 #[optimize(size)]
 pub fn before_line(h: &mut Host, line: &str) {
     let Some(r) = h.pkg_r.resume.as_ref().filter(|r| r.watch_lines) else { return };
+    let z = h.mh.gm.homing_position[2];
+    if r.layer.is_none() || r.line_offset.as_ref().is_none_or(|o| o.0 != z) {
+        let at = Some((z, saved_offset(h)));
+        rs(h).line_offset = at;
+    }
+    let r = h.pkg_r.resume.as_ref().unwrap();
     if r.map_due.is_some()
         && let Err(e) = restore_map(h)
     {
@@ -1672,10 +1701,14 @@ pub fn before_line(h: &mut Host, line: &str) {
     let has_z = line.contains('Z');
     if has_z && line.trim_start().starts_with(['G', 'g']) {
         r.line_z = None;
+        if layer.is_none() {
+            leaves_start(h);
+        }
     } else if same || r.line_z.is_none_or(|z| gz - z < MESH_STEP) {
         // (a macro's lift stays one until then)
         r.line_z = Some(gz);
     }
+    let r = h.pkg_r.resume.as_ref().unwrap();
     let tool = layer.is_some() && line.starts_with(['T', 't']);
     if same && !r.want && !has_z && r.leave.is_none() && !tool {
         return;
@@ -1688,6 +1721,25 @@ pub fn before_line(h: &mut Host, line: &str) {
         // logging.exception("ad5x_resume")
         log::error("ad5x_resume");
         log::error(&e.text());
+    }
+}
+
+// Ad5xResume._leaves_start: the file moves Z before its first line that prints:
+// a state from where the print's start left the nozzle doesn't fit any more
+#[optimize(size)]
+fn leaves_start(h: &mut Host) {
+    let r = rs(h);
+    if let Some(t) = r.taken.last() {
+        r.before_lift = t.0;
+    }
+    if r.running
+        && !r.lifting
+        && r.blocked.is_empty()
+        && r.lifted.is_none()
+        && r.paused.is_none()
+        && let Some(st) = r.on_file.clone()
+    {
+        offer(h, st);
     }
 }
 
@@ -1750,8 +1802,9 @@ fn line_seen(h: &mut Host, line: &str, z: (f64, f64), (new, same): (bool, bool),
     }
     let r = rs(h);
     r.line_z = Some(z.0);
-    // (up there: it isn't on its way to the layer yet)
-    let away = r.lifting || !r.blocked.is_empty() || r.lifted.is_some() || r.paused.is_some();
+    // It isn't on its way there yet, or (layer 1) it comes from wherever the
+    // print's start or a command after it left it
+    let away = r.layer.is_none() || r.lifting || !r.blocked.is_empty() || r.lifted.is_some() || r.paused.is_some();
     let leave = r.leave.take().filter(|_| !away);
     // (lifted: the file has the Z of up there, this line is on the layer)
     if same && !rs(h).want && rs(h).lifted.is_none() {
@@ -2159,6 +2212,135 @@ fn watch_down(h: &mut Host, eventtime: f64) -> f64 {
     watch_up(h, eventtime)
 }
 
+// Ad5xResume._saved_offset: the Z offset saved for the next print (None:
+// none), without a step that this print was continued without
+#[optimize(size)]
+fn saved_offset(h: &Host) -> PyVal {
+    if let Some(l) = &h.pkg_r.resume.as_ref().unwrap().left_out {
+        return seq(l).map_or(PyVal::None, |l| l[1].clone());
+    }
+    match super::ifs::state::saved(h, "zoffset") {
+        Some(PyVal::Dict(d)) => match dict_get_str(&d, "z") {
+            Some(z) if finite_num(z).unwrap_or(false) => z.clone(),
+            _ => PyVal::None,
+        },
+        _ => PyVal::None,
+    }
+}
+
+/// {k: v for k, v in st.items() if k not in keys}
+#[optimize(size)]
+fn without(st: &PyVal, keys: &[&str]) -> PyVal {
+    let mut st = st.clone();
+    if let PyVal::Dict(d) = &mut st {
+        d.retain(|(k, _)| !matches!(k, PyVal::Str(s) if keys.contains(&s.as_str())));
+    }
+    st
+}
+
+/// st[key], None without it
+#[optimize(size)]
+fn item<'a>(st: &'a PyVal, key: &str) -> Option<&'a PyVal> {
+    match st {
+        PyVal::Dict(d) => dict_get_str(d, key),
+        _ => None,
+    }
+}
+
+/// st[key][2] = v, on a copy of the list
+#[optimize(size)]
+fn set_z(st: &mut PyVal, key: &str, v: f64) -> R<()> {
+    let mut l = seq(getk(st, key)?)?.to_vec();
+    l[2] = PyVal::Float(v);
+    if let PyVal::Dict(d) = st {
+        dict_set(d, PyVal::str(key), PyVal::List(l));
+    }
+    Ok(())
+}
+
+// Ad5xResume._with_offset: st with the Z offset of now, the nozzle as much
+// higher or lower, and with the one from before the pause; None: it has them
+#[optimize(size)]
+fn with_offset(h: &Host, st: &PyVal) -> R<Option<PyVal>> {
+    let r = h.pkg_r.resume.as_ref().unwrap();
+    let z = h.mh.gm.homing_position[2];
+    let old = origin_z(st)?;
+    let was = item(st, "before_pause");
+    let before = match (&r.line_offset, was) {
+        (Some((z, saved)), _) => PyVal::List(vec![PyVal::Float(*z), saved.clone()]),
+        (None, Some(b)) => b.clone(),
+        _ => PyVal::List(vec![PyVal::Float(old), PyVal::None]),
+    };
+    let before = Some(before).filter(|b| idx(b, 0).and_then(|b| num(b, "-")).is_ok_and(|b| b != z));
+    let gone = r.left_out.is_none() && item(st, "left_out").is_some();
+    let same = match (&before, was) {
+        (Some(b), Some(w)) => b.py_eq(w),
+        (None, None) => true,
+        _ => false,
+    };
+    if z == old && same && !gone {
+        return Ok(None);
+    }
+    let at = state_z(st)? + (z - old);
+    let mut st = without(st, if gone { &["before_pause", "left_out"] } else { &["before_pause"] });
+    set_z(&mut st, "homing_origin", z)?;
+    set_z(&mut st, "toolhead_position", at)?;
+    if let (PyVal::Dict(d), Some(b)) = (&mut st, before) {
+        d.push((PyVal::str("before_pause"), b));
+    }
+    Ok(Some(st))
+}
+
+// Ad5xResume._leave_out: st without a Z offset step from the pause that would
+// press the nozzle into the lines printed again (STEP_KEPT)
+#[optimize(size)]
+fn leave_out(h: &mut Host, st: PyVal) -> R<PyVal> {
+    let st = without_step(st)?;
+    if let Some(l) = item(&st, "left_out") {
+        let step = pct_f(idx(l, 0)?, 2)?;
+        h.respond_info(
+            &format!("RESUME_INTERRUPTED: The Z offset step of {step} mm from the pause was left out, so the nozzle can't press into the print. Set it again while the print runs."),
+            true,
+        );
+    }
+    Ok(st)
+}
+
+#[optimize(size)]
+fn without_step(st: PyVal) -> R<PyVal> {
+    let Some(before) = item(&st, "before_pause").cloned() else { return Ok(st) };
+    let mut st = without(&st, &["before_pause"]);
+    let was = num(idx(&before, 0)?, "-")?;
+    let step = origin_z(&st)? - was;
+    if step < -STEP_KEPT - 1e-6 {
+        // (exactly -0.1 is kept)
+        st = without(&st, &["left_out"]);
+        set_z(&mut st, "homing_origin", was)?;
+        if let PyVal::Dict(d) = &mut st {
+            d.push((PyVal::str("left_out"), PyVal::List(vec![PyVal::Float(step), idx(&before, 1)?.clone()])));
+        }
+    }
+    Ok(st)
+}
+
+#[optimize(size)]
+fn origin_z(st: &PyVal) -> R<f64> {
+    num(idx(getk(st, "homing_origin")?, 2)?, "-")
+}
+
+// Ad5xResume._z_step: a Z offset step made in the pause, and Z z is where the
+// pause left it or as much higher or lower: nothing else has moved it
+#[optimize(size)]
+fn z_step(h: &mut Host, z: f64) -> R<bool> {
+    if rs(h).paused.is_none() {
+        return Ok(false);
+    }
+    let old = origin_z(rs(h).on_file.as_ref().unwrap())?;
+    let step = h.mh.gm.homing_position[2] - old;
+    let off = z - file_z(h)?;
+    Ok(step != 0. && (off.abs() < Z_SAME || (off - step).abs() < Z_SAME))
+}
+
 // Ad5xResume._pause_left: Z is on its way from where the pause left it
 #[optimize(size)]
 fn pause_left(h: &mut Host) -> R<bool> {
@@ -2177,17 +2359,19 @@ fn watch_pause(h: &mut Host, eventtime: f64) -> R<()> {
     let r = rs(h);
     let paused = r.paused.is_some();
     r.ifs_moved = paused && (busy || r.ifs_moved);
+    let now = position(h);
+    let z = now[2];
+    let step = z_step(h, z)?;
+    let r = rs(h);
     if r.z_homed
         || down
         || !r.taken.is_empty()
-        || paused && (!r.blocked.is_empty() && !r.ifs_moved || r.lifted.is_some())
+        || paused && !step && (!r.blocked.is_empty() && !r.ifs_moved || r.lifted.is_some())
         || h.gcode_mutex.test() && !busy
     {
         rs(h).rests = None;
         return Ok(());
     }
-    let now = position(h);
-    let z = now[2];
     let (pos, rest) = match &rs(h).rests {
         Some((at, m)) if at[2] == z => (*at, m.get()),
         _ => {
@@ -2203,15 +2387,18 @@ fn watch_pause(h: &mut Host, eventtime: f64) -> R<()> {
     if !paused {
         let far = (z - file_z(h)?).abs() >= Z_SAME;
         let r = rs(h);
-        let write = far || r.lifting || !r.blocked.is_empty();
+        let mut write = far || r.lifting || !r.blocked.is_empty();
         r.lifting = false;
-        let st = match r.lifted.clone() {
+        let mut st = match r.lifted.clone() {
             Some((_, st, number)) => {
                 drop_one(h, number);
                 st
             }
             None => r.on_file.clone().unwrap(),
         };
+        if let Some(moved) = with_offset(h, &st)? {
+            (st, write) = (moved, true);
+        }
         let up = with_pos(&st, pos);
         if write {
             submit_state(h, up.clone());
@@ -2221,8 +2408,16 @@ fn watch_pause(h: &mut Host, eventtime: f64) -> R<()> {
         r.on_file = Some(up);
         r.blocked.clear();
         z_here(h, Z_MOVED);
-    } else if !rs(h).blocked.is_empty() {
-        let up = with_pos(rs(h).on_file.as_ref().unwrap(), pos);
+    } else if step || !rs(h).blocked.is_empty() {
+        if let Some((_, _, number)) = rs(h).lifted.take() {
+            drop_one(h, number);
+        }
+        let r = rs(h);
+        let (layer, st) = (r.paused.clone().unwrap(), r.on_file.clone().unwrap());
+        if let Some(moved) = with_offset(h, &layer)? {
+            rs(h).paused = Some(moved);
+        }
+        let up = with_pos(&with_offset(h, &st)?.unwrap_or(st), pos);
         let r = rs(h);
         r.on_file = Some(up.clone());
         r.blocked.clear();
@@ -2245,12 +2440,15 @@ fn watch_pause(h: &mut Host, eventtime: f64) -> R<()> {
 // Ad5xResume._pause_over: the file is printed again: the layer's own state
 #[optimize(size)]
 fn pause_over(h: &mut Host, st: PyVal) -> R<()> {
+    // (the print goes on with the pause's step: it is the print's now)
+    let step = item(&st, "before_pause").is_some();
+    let st = without(&st, &["before_pause"]);
     let up = file_z(h)?;
     if let Some((_, _, number)) = rs(h).lifted.take() {
         drop_one(h, number);
     }
     let far = (up - state_z(&st)?).abs() >= Z_SAME;
-    if far || !rs(h).blocked.is_empty() {
+    if far || step || !rs(h).blocked.is_empty() {
         offer(h, st.clone());
     }
     let r = rs(h);
@@ -2571,6 +2769,21 @@ pub fn snapshot(h: &mut Host, eventtime: f64) -> R<Option<PyVal>> {
             heaters.push((PyVal::str(name), key(&d, "target")?.clone()));
         }
     }
+    let r = rs(h);
+    if heaters.first().is_some_and(|(k, t)| matches!(k, PyVal::Str(s) if s == "extruder") && !truthy(t)) {
+        // Turned off by hand in a print (the bed too): a resume needs what it
+        // printed with so far
+        let st = match r.taken.last() {
+            Some(t) => Some(&t.1),
+            None => r.on_file.as_ref().filter(|_| r.running),
+        };
+        if let Some(st) = st
+            && let old @ PyVal::Dict(d) = getk(st, "heaters")?
+            && truthy(get_or(old, "extruder", &PyVal::None)?)
+        {
+            heaters = d.clone();
+        }
+    }
     let mut pa = PyVal::None;
     if h.printer.has_object("extruder")
         && let Some(es) = status(h, "extruder", eventtime)?
@@ -2603,7 +2816,8 @@ pub fn snapshot(h: &mut Host, eventtime: f64) -> R<Option<PyVal>> {
     };
     let vsd_pos = h.vsd.as_ref().unwrap().file_position;
     let time = crate::live::replay::wall_time().unwrap_or_else(super::ad5x_soak::wall_now);
-    Ok(Some(PyVal::dict(vec![
+    let left = rs(h).left_out.clone();
+    let mut st = vec![
         ("format", PyVal::Int(FORMAT)),
         ("time", PyVal::Float(time)),
         ("file", PyVal::Str(path)),
@@ -2633,7 +2847,9 @@ pub fn snapshot(h: &mut Host, eventtime: f64) -> R<Option<PyVal>> {
         ("fan", fan),
         ("mesh", mesh),
         ("ifs", ifs_st),
-    ])))
+    ];
+    st.extend(left.map(|l| ("left_out", l)));
+    Ok(Some(PyVal::dict(st)))
 }
 
 impl Ad5xResume {
@@ -2647,6 +2863,12 @@ impl Ad5xResume {
 // Ad5xResume.get_status
 #[optimize(size)]
 pub fn get_status(r: &Ad5xResume) -> R<PyVal> {
+    // The saved Z offset to count the user's next step from, while a pause's
+    // step is left out (ad5x.cfg, SET_GCODE_OFFSET)
+    let base = match &r.left_out {
+        Some(l) => idx(l, 1)?.clone(),
+        None => PyVal::None,
+    };
     Ok(match &r.saved {
         None => PyVal::dict(vec![
             ("available", PyVal::Bool(false)),
@@ -2654,6 +2876,7 @@ pub fn get_status(r: &Ad5xResume) -> R<PyVal> {
             ("file", PyVal::str("")),
             ("z", PyVal::Float(0.)),
             ("time", PyVal::Float(0.)),
+            ("zoffset_base", base),
         ]),
         Some(s) => PyVal::dict(vec![
             ("available", PyVal::Bool(r.blocked.is_empty())),
@@ -2661,6 +2884,7 @@ pub fn get_status(r: &Ad5xResume) -> R<PyVal> {
             ("file", PyVal::Str(basename(getk(s, "file")?)?)),
             ("z", idx(getk(s, "gcode_position")?, 2)?.clone()),
             ("time", getk(s, "time")?.clone()),
+            ("zoffset_base", base),
         ]),
     })
 }
@@ -2847,6 +3071,12 @@ pub fn command(h: &mut Host, name: &str, gcmd: &mut GCodeCommand) -> Option<CRes
         "_KILN_RESUME_MESH" => restore_mesh(h),
         "_KILN_RESUME_Y_BACKOFF" => cmd_backoff(h),
         "_KILN_RESUME_Z" => cmd_resume_z(h, gcmd),
+        // the user has set the Z offset again, or another print starts with
+        // the saved one
+        "_KILN_Z_STEP_SET" => {
+            rs(h).left_out = None;
+            Ok(())
+        }
         _ => return None,
     })
 }
@@ -2878,10 +3108,13 @@ fn refuse_head(h: &mut Host, gcmd: &GCodeCommand, st: &PyVal) -> CResult {
     let s = super::ifs::state::ifs(h);
     let now = s.channel as i128;
     let guess = s.channel_source == "adopted";
+    let failed = !s.cut_source.is_empty();
     let left = if now == 0 {
         Left::Unknown
     } else if loose {
         Left::Loose
+    } else if failed {
+        Left::Failed
     } else if cut {
         Left::Cut
     } else {
@@ -2915,10 +3148,12 @@ fn strand(h: &mut Host) -> (i64, i64, bool) {
 }
 
 /// What is in the toolhead when a resume is refused: nothing, a loose old
-/// end, a strand the power cut stopped on its way, one nobody knows
+/// end, a strand whose unload failed after its cut, one the power cut stopped
+/// on its way, one nobody knows
 enum Left {
     Empty,
     Loose,
+    Failed,
     Cut,
     Unknown,
 }
@@ -2935,15 +3170,17 @@ fn head_refusal(left: Left, chan: i128, now: i128) -> (String, String) {
             format!("Load {name} there (IFS_LOAD SLOT={}; new filament into the slot before that if it ran out)", slot(chan)),
             String::new(),
         )
-    } else if matches!(left, Left::Loose | Left::Cut) {
+    } else if matches!(left, Left::Loose | Left::Failed | Left::Cut) {
         let loose = matches!(left, Left::Loose);
         let why = if loose {
-            "only a loose end of filament is in the toolhead"
+            "only a loose end of filament is in the toolhead".to_string()
+        } else if matches!(left, Left::Failed) {
+            format!("the unload of slot {now} failed, so its filament may be cut and not reach the nozzle")
         } else {
-            "the power went while filament was on its way in or out of the toolhead, so it isn't known whether it is through to the nozzle"
+            "the power went while filament was on its way in or out of the toolhead, so it isn't known whether it is through to the nozzle".to_string()
         };
         let hint = if loose { "" } else { " If you know that it is in the nozzle: RESUME_INTERRUPTED CONFIRM=1 FORCE=1 without the PAUSE" };
-        (why.to_string(), format!("Load it again there: IFS_LOAD SLOT={} FORCE=1", if chan != 0 { chan } else { now }), hint.to_string())
+        (why, format!("Load it again there: IFS_LOAD SLOT={} FORCE=1", if chan != 0 { chan } else { now }), hint.to_string())
     } else {
         let (from, name) = if now == 0 { (", nor from which slot it is", "IFS_SET_CHANNEL CHANNEL=n with the slot it is from, then ") } else { ("", "") };
         let hint = if chan == 0 {
@@ -3076,6 +3313,8 @@ fn cmd_resume(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     }
     refuse_head(h, gcmd, &st)?;
     tell_map(h, &st);
+    let st = leave_out(h, st).map_err(cmd_exc)?;
+    let position = getk(&st, "position").map_err(cmd_exc)?;
     let base = basename(&file).map_err(cmd_exc)?;
     let z = pct_f(idx(getk(&st, "gcode_position").map_err(cmd_exc)?, 2).map_err(cmd_exc)?, 2).map_err(cmd_exc)?;
     if gcmd.get_int("CONFIRM", Some(Some(0)), Check::NONE)?.unwrap() == 0 {
@@ -3133,6 +3372,7 @@ fn cmd_resume(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     r.saved = None;
     r.xy_base = None;
     r.running = true;
+    r.left_out = item(&st, "left_out").filter(|l| !matches!(l, PyVal::None)).cloned();
     r.map_due = Some(st);
     z_here(h, Z_MOVED_PRINT);
     rs(h).z_offsets = z_offset(h);
@@ -3366,6 +3606,34 @@ fn cmd_select(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
 mod tests {
     use super::*;
 
+    // _leave_out: what of a pause's Z offset steps stays in the resume, as
+    // test_ad5x_resume.py has it
+    #[test]
+    #[optimize(size)]
+    fn step_left_out() {
+        let f = |v: f64| PyVal::Float(v);
+        let st = |z: f64| {
+            PyVal::dict(vec![
+                ("homing_origin", PyVal::List(vec![f(0.), f(0.), f(z), f(0.)])),
+                ("before_pause", PyVal::List(vec![f(-0.05), f(0.02)])),
+            ])
+        };
+        for steps in [&[-0.3][..], &[-0.05; 4], &[-0.11], &[-0.3, 0.15], &[0.1, -0.25]] {
+            let s = without_step(st(steps.iter().fold(-0.05, |z, d| z + d))).unwrap();
+            assert_eq!(origin_z(&s).unwrap(), -0.05, "{steps:?}");
+            assert!(item(&s, "before_pause").is_none());
+            assert!(idx(item(&s, "left_out").unwrap(), 1).unwrap().py_eq(&f(0.02)));
+            // a second power cut in that resume: once
+            assert!(without_step(s.clone()).unwrap().py_eq(&s));
+        }
+        for steps in [&[-0.1][..], &[-0.05; 2], &[-0.02; 5], &[-0.3, 0.25], &[0.3], &[0.1, 0.2], &[-0.2, 0.5]] {
+            let z = steps.iter().fold(-0.05, |z, d| z + d);
+            let s = without_step(st(z)).unwrap();
+            assert_eq!(origin_z(&s).unwrap(), z, "{steps:?}");
+            assert!(item(&s, "before_pause").is_none() && item(&s, "left_out").is_none());
+        }
+    }
+
     #[test]
     #[optimize(size)]
     fn paths_as_posixpath() {
@@ -3395,7 +3663,7 @@ mod tests {
         // tools/edge-oracle/kiln/r_resume_cases.py: CPython's check_state
         let cases = pyval::json_loads(include_str!("ad5x_resume_cases.json")).unwrap();
         let PyVal::List(cases) = cases else { panic!("cases") };
-        assert_eq!(cases.len(), 114);
+        assert_eq!(cases.len(), 136);
         for c in &cases {
             let PyVal::Dict(d) = c else { panic!("case") };
             let text = match dict_get_str(d, "state") {
@@ -3900,6 +4168,9 @@ mod tests {
         let (why, t) = head_refusal(Left::Loose, 0, 2);
         assert_eq!(why, "only a loose end of filament is in the toolhead");
         assert!(t.ends_with("IFS_LOAD SLOT=2 FORCE=1, then RESUME."), "{t}");
+        let (why, t) = head_refusal(Left::Failed, 3, 2);
+        assert_eq!(why, "the unload of slot 2 failed, so its filament may be cut and not reach the nozzle");
+        assert!(t.ends_with("IFS_LOAD SLOT=3 FORCE=1, then RESUME. If you know that it is in the nozzle: RESUME_INTERRUPTED CONFIRM=1 FORCE=1 without the PAUSE"), "{t}");
         // cut, but no slot known in either
         let (_, t) = head_refusal(Left::Unknown, 0, 0);
         assert!(t.ends_with("IFS_LOAD SLOT=n FORCE=1, then RESUME."), "{t}");

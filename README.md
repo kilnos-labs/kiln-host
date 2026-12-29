@@ -13,10 +13,10 @@ Either way, Kiln OS starts Python klippy instead whenever kiln-host can't
 run your config and plugins, or fails.
 
 This tree is exported from the bleeding-edge branch of Kiln OS at commit
-fd02b42e. Kiln OS's v1.3 line builds its `/usr/bin/kiln-host` from
+af70bc84. Kiln OS's v1.3 line builds its `/usr/bin/kiln-host` from
 this source from v1.3.0-rc3 on: `rust/build.sh rust/kiln-host HOST_DIR`,
 without features, 6294956 bytes, sha256
-`c91fcb7040c800eaa11a54e870056482479b16787bfe6bc6934fdc16948879d5`.
+`0731081700bfb92d8e9ed6bc66d798ba780d4aebefbb9b062463fc04db89f11e`.
 
 ## What it is
 
@@ -58,7 +58,28 @@ mode, on x86-64 and under qemu, with oracle cases on a Creator 5 config;
 it wasn't tested on its own on a printer.
 
 This update follows the changes for the Kiln OS test release after
-v1.3.1-rc6:
+v1.3.1-rc7:
+
+- `RESUME_INTERRUPTED`: a Z offset step made in a pause is kept through a
+  power cut. If the steps of that pause add up to more than 0.1 mm down,
+  they are left out and a message says so, because the last few seconds of
+  lines are printed again and the nozzle would press into them. The print
+  can be continued after its heaters were turned off, at the nozzle and
+  bed temperatures it had. A lift that a command makes just before the
+  first layer no longer makes it start too high: a power cut in that
+  moment can't be continued.
+- An IFS unload that fails after the cut: the slot is no longer taken as
+  loaded up to the nozzle. The next print loads it again, `RESUME` and
+  `RESUME_INTERRUPTED` are refused until it is loaded (`FORCE=1` goes on
+  anyway), and a restart doesn't forget it.
+- With Flashforge's IFS firmware, the console says when the IFS is reset to
+  try selecting a slot again.
+
+They are checked against klippy as below, but haven't run on a printer
+yet.
+
+The update before (bleeding-edge fd02b42e) followed the changes for Kiln
+OS v1.3.1-rc7:
 
 - The IFS picks the loaded slots by how different two colors look
   (distance in the Oklab color space, a wrong hue counting 1.5 times a
@@ -86,8 +107,8 @@ v1.3.1-rc6:
 They are checked against klippy as below, but haven't run on a printer
 yet.
 
-The update before (bleeding-edge 88567208) followed the changes for Kiln
-OS v1.3.1-rc6:
+Before it (bleeding-edge 88567208) came the changes for Kiln OS
+v1.3.1-rc6:
 
 - Continuing a print after a power cut: the state is also saved at every
   new layer, in a pause and when the bed mesh has changed the height. A
@@ -217,10 +238,10 @@ Measured by the tests (details in [docs/TESTING.md](docs/TESTING.md)):
   on x86-64 and within 3 ulp on MIPS, where the printer's math library
   rounds a few functions differently.
 - 461 config cases give the same results as klippy.
-- 456 Rust tests pass (`cargo test --workspace` with the test-harness
+- 457 Rust tests pass (`cargo test --workspace` with the test-harness
   features).
-- 294 live replay scenarios match klippy's traces.
-- 2475 of 2475 items of Kiln OS's own Python are covered (tested or
+- 304 live replay scenarios match klippy's traces.
+- 2512 of 2512 items of Kiln OS's own Python are covered (tested or
   justified).
 - The oracle checks also run on the MIPS build under qemu.
 

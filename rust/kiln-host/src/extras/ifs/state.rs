@@ -302,6 +302,9 @@ pub struct Ifs {
     pub tube_slot: i64,
     pub find_strand: Option<i64>,
     pub unload_strand: i64,
+    /// IFS.cut_source: the loaded slot's strand is maybe cut
+    /// (_note_maybe_cut): how the slot was known before, "" not cut
+    pub cut_source: String,
     /// IFS.strand_move: the strand a swap or unload is moving, saved
     /// before it moves (ifs_strand_move): (slot taken out, slot loaded)
     pub strand_move: Option<(i64, i64)>,
@@ -429,6 +432,7 @@ impl Ifs {
             head_found: 0,
             find_result: String::new(),
             find_open: false,
+            cut_source: String::new(),
             strand_move: None,
             strand_open: 0,
             tube_left: 0,
@@ -834,6 +838,7 @@ impl Host {
         let s = ifs(self);
         s.start_slot = 0;
         s.tube_left = 0;
+        s.cut_source.clear();
         s.nozzle.take_if(|n| n.0 != chan);
         if !moved {
             super::strand::drop_move(self)?;
