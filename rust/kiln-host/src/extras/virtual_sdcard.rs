@@ -72,6 +72,23 @@ pub struct SdFile {
     pending_cr: bool,
 }
 
+#[cfg(test)]
+impl SdFile {
+    pub(crate) fn for_test(name: String) -> Self {
+        let (file, _) = open_file(std::path::Path::new(&name)).unwrap();
+        Self {
+            name,
+            file: Arc::new(file),
+            raw_pos: 0,
+            seeks: 0,
+            buf: Vec::new(),
+            decoded: Vec::new(),
+            carry: Vec::new(),
+            pending_cr: false,
+        }
+    }
+}
+
 /// `class PrintStats`
 pub struct PrintStats {
     pub filename: String,
