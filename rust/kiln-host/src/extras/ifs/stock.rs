@@ -389,6 +389,9 @@ pub fn load(h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpEr
                 let cmd = ifs(h).retract_cmd(chan, b, u);
                 command(h, &cmd)?;
                 wait_ready(h, ut, &format!("back off channel {chan}"))?;
+                if attempt == 0 {
+                    super::strand::clear_way(h, chan)?;
+                }
             }
             Err(e) => return Err(e),
         }
@@ -400,13 +403,10 @@ pub fn load(h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpEr
 // IFS._push (serial), after its _track: the extruder move queued first,
 // then F10 with it; F112 after (stock stops the feed after the push)
 #[optimize(size)]
-pub fn push(h: &mut Host, chan: i64, length: f64) -> Result<(), OpError> {
-    let (ps, lt) = {
-        let c = &ifs(h).cfg;
-        (c.push_speed, c.load_timeout)
-    };
-    prim::run(h, &format!("M83\nG1 E{} F{}", fmt(length), fmt(ps)))?;
-    let cmd = ifs(h).feed_cmd(chan, length, ps);
+pub fn push(h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
+    let lt = ifs(h).cfg.load_timeout;
+    prim::run(h, &format!("M83\nG1 E{} F{}", fmt(length), fmt(speed)))?;
+    let cmd = ifs(h).feed_cmd(chan, length, speed);
     command(h, &cmd)?;
     kiln_motion::toolhead::wait_moves(h);
     wait_ready(h, lt, &format!("purge push channel {chan}"))?;

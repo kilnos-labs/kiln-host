@@ -32,6 +32,8 @@ pub struct Ifs {
     /// every option read, in order, with its value
     pub values: Vec<(&'static str, PyVal)>,
     pub material_temps: Vec<(String, f64)>,
+    /// purge_flow_<type>, mm3/s (types in upper case)
+    pub purge_flows: Vec<(String, f64)>,
     pub templates: Vec<Template>,
 }
 
@@ -136,6 +138,15 @@ fn ifs_new(p: &mut Printer, config: &ConfigWrapper) -> Result<Object> {
     v.push(("push_speed", config.getfloat("push_speed").d(300.0).above(0.0).val()?));
     v.push(("flush_length", config.getfloat("flush_length").d(90.0).minval(0.0).val()?));
     v.push(("flush_speed", config.getfloat("flush_speed").d(300.0).above(0.0).val()?));
+    v.push(("purge_by_color", config.getboolean("purge_by_color").d(false).val()?));
+    v.push(("purge_multiplier", config.getfloat("purge_multiplier").d(0.7).maxval(3.0).above(0.0).val()?));
+    v.push(("purge_head_length", config.getfloat("purge_head_length").d(85.0).minval(0.0).val()?));
+    let mut purge_flows: Vec<(String, f64)> = Vec::new();
+    for opt in config.get_prefix_options("purge_flow_")? {
+        let f = config.getfloat(&opt).minval(4.).maxval(40.).f()?;
+        purge_flows.push((opt["purge_flow_".len()..].to_uppercase(), f));
+    }
+    v.push(("purge_nozzle", config.getfloat("purge_nozzle").d(0.4).above(0.0).val()?));
     v.push(("prefeed_on_insert", config.getboolean("prefeed_on_insert").d(true).val()?));
     v.push(("prefeed_length", config.getfloat("prefeed_length").d(600.0).above(0.0).val()?));
     v.push(("prefeed_speed", config.getfloat("prefeed_speed").d(1200.0).above(0.0).val()?));
@@ -204,5 +215,5 @@ fn ifs_new(p: &mut Printer, config: &ConfigWrapper) -> Result<Object> {
     // print_start.cfg's PRINT_START (Kiln a1a360e1)
     p.register_command("_IFS_FIRST_LOADED")?;
     let templates = vec![before_gcode, cut_gcode, unload_gcode, purge_start_gcode, purge_gcode, prime_gcode, prime_at_print_gcode, after_gcode, abort_gcode];
-    Ok(Rc::new(Ifs { name: config.get_name().to_string(), mode, values: v, material_temps, templates }))
+    Ok(Rc::new(Ifs { name: config.get_name().to_string(), mode, values: v, material_temps, purge_flows, templates }))
 }

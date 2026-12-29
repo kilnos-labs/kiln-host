@@ -68,7 +68,7 @@ const Z_MOVED: f64 = 0.05;
 const Z_MOVED_PRINT: f64 = 1.;
 /// The nozzle up at rest this far (mm) from the Z on file: written again
 const Z_SAME: f64 = 0.02;
-const LIFT_MOVED: &str = "the nozzle was being lifted or lowered when the power went";
+const LIFT_MOVED: &str = "the nozzle was being lifted or lowered when it stopped";
 const PAUSE_MOVED: &str = "Z moved after the print was paused";
 const RESUME_MOVED: &str = "it was being continued and the nozzle was on its way up or down";
 /// Further than this (mm) off the axes: the steps don't tell where it stopped
@@ -1284,12 +1284,9 @@ fn at_exit(h: &mut Host) -> R<()> {
     let now = h.monotonic();
     release(h, now);
     ends_here(h)?;
-    if rs(h).ended_up {
-        let r = rs(h);
-        r.lifting = false;
-        r.blocked.clear();
-        z_here(h, Z_MOVED);
-    }
+    let r = rs(h);
+    r.lifting = false;
+    r.blocked.clear();
     Ok(())
 }
 
@@ -1305,10 +1302,9 @@ fn ends_here(h: &mut Host) -> R<()> {
         if !r.lifting && r.blocked.is_empty() {
             submit_state(h, with_blocked(&st, LIFT_MOVED));
         }
-        let r = rs(h);
-        r.on_file = Some(with_pos(&st, pos));
-        r.ended_up = true;
+        rs(h).on_file = Some(with_pos(&st, pos));
     }
+    rs(h).ended_up = true;
     Ok(())
 }
 
@@ -1456,23 +1452,38 @@ fn watch_z(h: &mut Host) -> R<()> {
     if r.moves {
         return Ok(());
     }
-    let Some(st) = r.on_file.clone() else { return Ok(()) };
+    let Some(mut st) = r.on_file.clone() else { return Ok(()) };
     if truthy(get_or(&st, "blocked", &PyVal::None)?) && !r.blocked.is_empty() {
         // (blocked in an earlier session: for good)
         return Ok(());
     }
     let r = rs(h);
-    if r.lifting && r.running && !r.z_homed && !at_rest(h) {
+    let ended = r.ended_up && !r.z_homed;
+    if (r.lifting && r.running && !r.z_homed || ended) && !at_rest(h) {
         // (the file refuses)
         return Ok(());
     }
+    let pos = position(h);
+    if ended && !h.printer.in_shutdown_state && z_known(h, pos[2]) {
+        // Where the print's last moves have left the nozzle
+        st = with_pos(&st, pos);
+        rs(h).on_file = Some(st.clone());
+        z_here(h, Z_MOVED);
+    }
     let moved = z_moved(h) - rs(h).z_lifted;
     let left = rs(h).paused.is_some() && pause_left(h)?;
+    let down = h.printer.in_shutdown_state;
     let r = rs(h);
     let why = if r.z_homed {
         "Z was homed after it stopped".to_string()
     } else if moved.abs() > r.z_limit {
-        format!("Z moved {} mm after it stopped", py::fmt_f(moved, 2))
+        // (the moves a shutdown cut off, the pause's own lift, the IFS
+        // module's in it: nobody else moved it)
+        if down || r.running && (r.paused.is_none() || r.ifs_moved) {
+            LIFT_MOVED.to_string()
+        } else {
+            format!("Z moved {} mm after it stopped", py::fmt_f(moved, 2))
+        }
     } else if left {
         // (queued: the nozzle is on its way)
         PAUSE_MOVED.to_string()
@@ -1483,9 +1494,6 @@ fn watch_z(h: &mut Host) -> R<()> {
         // Z is back, or only on its way through there (a shutdown cut the
         // moves off: nobody knows where)
         if !h.printer.in_shutdown_state && at_rest(h) {
-            if rs(h).ended_up {
-                z_here(h, Z_MOVED);
-            }
             let r = rs(h);
             r.blocked.clear();
             r.ended_up = false;
@@ -1668,14 +1676,52 @@ pub fn before_line(h: &mut Host, line: &str) {
         // (a macro's lift stays one until then)
         r.line_z = Some(gz);
     }
-    if same && !r.want && !has_z && r.leave.is_none() {
+    let tool = layer.is_some() && line.starts_with(['T', 't']);
+    if same && !r.want && !has_z && r.leave.is_none() && !tool {
         return;
     }
-    if let Err(e) = line_seen(h, line, (gz, tz), (new, same), has_z) {
+    let seen = match tool.then(|| tool_seen(h, line)) {
+        Some(Ok(false)) | None => line_seen(h, line, (gz, tz), (new, same), has_z),
+        Some(v) => v.map(|_| ()),
+    };
+    if let Err(e) = seen {
         // logging.exception("ad5x_resume")
         log::error("ad5x_resume");
         log::error(&e.text());
     }
+}
+
+// _before_line at a T line: everything before the colour change is printed, a
+// print continued after it must not print that again in the new colour. False:
+// it changes nothing
+#[optimize(size)]
+fn tool_seen(h: &mut Host, line: &str) -> R<bool> {
+    if is_up(h) || !changes(h, line) {
+        return Ok(false);
+    }
+    let now = h.monotonic();
+    let m = mark(h);
+    take(h, now, m)?;
+    let r = rs(h);
+    if let Some(t) = r.taken.last() {
+        // (the change lifts the nozzle)
+        r.before_lift = t.0;
+    }
+    r.want = true;
+    r.leave = None;
+    Ok(true)
+}
+
+// Ad5xResume._changes: line is a tool change of the IFS to a slot that isn't
+// loaded
+#[optimize(size)]
+fn changes(h: &mut Host, line: &str) -> bool {
+    let tool = line[1..].split(';').next().unwrap_or("").trim();
+    if h.pkg_i.ifs.is_none() || !tool.bytes().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let ifs = super::ifs::state::ifs(h);
+    tool.parse::<usize>().ok().and_then(|t| ifs.tool_map.get(t)).is_some_and(|&s| s != ifs.channel)
 }
 
 // _before_line past its first return
@@ -1707,7 +1753,8 @@ fn line_seen(h: &mut Host, line: &str, z: (f64, f64), (new, same): (bool, bool),
     // (up there: it isn't on its way to the layer yet)
     let away = r.lifting || !r.blocked.is_empty() || r.lifted.is_some() || r.paused.is_some();
     let leave = r.leave.take().filter(|_| !away);
-    if same && !rs(h).want {
+    // (lifted: the file has the Z of up there, this line is on the layer)
+    if same && !rs(h).want && rs(h).lifted.is_none() {
         return Ok(());
     }
     let now = h.monotonic();
@@ -1914,10 +1961,14 @@ fn is_up(h: &mut Host) -> bool {
     rs(h).line_z.is_some_and(|z| gz - z >= MESH_STEP)
 }
 
-// Ad5xResume._above: the G-code Z gz isn't the layer's of st: a Z hop of the
-// file, or a macro that ended somewhere else
+// Ad5xResume._above: the G-code Z gz isn't the layer's, or not that of st: a Z
+// hop of the file, or a macro that ended somewhere else (st of a tool change
+// can be in a hop itself)
 #[optimize(size)]
-fn above(st: &PyVal, gz: f64) -> R<bool> {
+fn above(layer: Option<(f64, f64)>, st: &PyVal, gz: f64) -> R<bool> {
+    if layer.is_some_and(|l| (gz - l.0).abs() >= MESH_STEP) {
+        return Ok(true);
+    }
     let z = num(idx(getk(st, "gcode_position")?, 2)?, "-")?;
     let origin = num(idx(getk(st, "homing_origin")?, 2)?, "-")?;
     Ok((gz - z - origin).abs() >= MESH_STEP)
@@ -1983,7 +2034,7 @@ fn watch_up(h: &mut Host, eventtime: f64) -> f64 {
             let r = rs(h);
             r.rise = Some(rise);
             let st = r.on_file.clone().unwrap_or(st);
-            let (st, _) = state_at(st, gz, pos, up);
+            let (st, _) = state_at(rs(h).layer, st, gz, pos, up);
             prepare(h, Some(st));
             return again;
         }
@@ -1992,7 +2043,7 @@ fn watch_up(h: &mut Host, eventtime: f64) -> f64 {
         return again;
     }
     rs(h).lifting = false;
-    let (there, off) = state_at(st.clone(), gz, pos, up);
+    let (there, off) = state_at(rs(h).layer, st.clone(), gz, pos, up);
     rs(h).on_file = Some(there.clone());
     prepare(h, Some(there.clone()));
     let ready = rs(h).ready.take();
@@ -2009,8 +2060,8 @@ fn watch_up(h: &mut Host, eventtime: f64) -> f64 {
 // Ad5xResume._at: st for a nozzle that rests at pos: as it is on its layer
 // (false)
 #[optimize(size)]
-fn state_at(st: PyVal, gz: f64, pos: [f64; 3], up: bool) -> (PyVal, bool) {
-    if up || above(&st, gz).unwrap_or(true) { (with_pos(&st, pos), true) } else { (st, false) }
+fn state_at(layer: Option<(f64, f64)>, st: PyVal, gz: f64, pos: [f64; 3], up: bool) -> (PyVal, bool) {
+    if up || above(layer, &st, gz).unwrap_or(true) { (with_pos(&st, pos), true) } else { (st, false) }
 }
 
 // Ad5xResume._prepare: the eMMC's part of the work for st is done while the
@@ -2469,7 +2520,12 @@ fn take_locked(h: &mut Host) -> R<()> {
         return Ok(());
     }
     let m = mark(h);
-    take(h, now, m)?;
+    if take(h, now, m)? {
+        // Before layer 1 no line of the file has set it: a lift that follows
+        // counts from here
+        let gz = h.mh.gm.last_position[2];
+        rs(h).line_z = Some(gz);
+    }
     Ok(())
 }
 
@@ -2622,6 +2678,16 @@ fn real_z(h: &mut Host, tz: f64) -> f64 {
     tz + rs(h).z_lifted
 }
 
+// Ad5xResume._box_front: Y of the purge box's front edge, as ad5x.cfg's
+// _KILN_LEAVE_BOX has it; None on a printer without that box
+#[optimize(size)]
+fn box_front(h: &mut Host) -> R<Option<f64>> {
+    let name = "gcode_macro _PURGE_BOX_POS";
+    let t = h.monotonic();
+    let Some(v) = status(h, name, t)? else { return Ok(None) };
+    Ok(Some(220. + num(key(&v, "dy")?, "+")?))
+}
+
 // Ad5xResume.resume_script: the G-code that continues saved state st
 #[optimize(size)]
 pub fn resume_script(h: &mut Host, st: &PyVal, sd_path: &str) -> R<Vec<String>> {
@@ -2710,9 +2776,22 @@ pub fn resume_script(h: &mut Host, st: &PyVal, sd_path: &str) -> R<Vec<String>> 
     if truthy(&nozzle) {
         out.push(format!("M109 S{}", f(&nozzle)?));
     }
-    // Above the resume point, prime, then down onto it
+    // Above the resume point, prime, then down onto it. A point in the
+    // purge box: in front of the box first, then along Y into it, clear of
+    // the waste chute lever (Discord report #7)
     out.push("G90".into());
-    out.push(format!("G1 X{} Y{} F6000", f(gx)?, f(gy)?));
+    let mut in_box = None;
+    if let Some(front) = box_front(h)? {
+        if num(gy, "+")? + num(oy, "+")? > front + 0.5 {
+            in_box = Some(front - num(oy, "-")?);
+        }
+    }
+    if let Some(y) = in_box {
+        out.push(format!("G1 X{} Y{} F6000", f(gx)?, f4(y)));
+        out.push(format!("G1 Y{} F3000", f(gy)?));
+    } else {
+        out.push(format!("G1 X{} Y{} F6000", f(gx)?, f(gy)?));
+    }
     out.push("M83".into());
     out.push(format!("G1 E{} F300", f4(prime)));
     out.push("_KILN_RESUME_Z MOVES=1".into());
@@ -2962,6 +3041,9 @@ fn cmd_resume(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     if state == "printing" || state == "paused" {
         return Err(cerr("RESUME_INTERRUPTED: a print is running"));
     }
+    if let Some(refusal) = super::ad5x_setup::print_refusal(h) {
+        return Err(cerr(format!("RESUME_INTERRUPTED: {refusal}")));
+    }
     // Ad5xResume._wait_moves: the step count has the queued moves then
     kiln_motion::toolhead::wait_moves(h);
     watch_z(h).map_err(cmd_exc)?;
@@ -3065,7 +3147,10 @@ fn cmd_resume(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     // Ad5xResume._goes_on: the file runs on where the nozzle is now, or will
     // be in a moment
     let gz = h.mh.gm.last_position[2];
-    rs(h).line_z = Some(gz);
+    let tz = h.mh.th.commanded_pos[2];
+    let r = rs(h);
+    r.line_z = Some(gz);
+    r.layer = Some((gz, tz));
     offer(h, st);
     // The SD reader has the print started in a moment, but this command holds
     // the G-code lock: no line of the file and no other command runs before

@@ -208,8 +208,8 @@ impl Backend for SerialBackend {
         stock::load(h, chan, length, speed)
     }
     #[optimize(size)]
-    fn push(&self, h: &mut Host, chan: i64, length: f64) -> Result<(), OpError> {
-        stock::push(h, chan, length)
+    fn push(&self, h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
+        stock::push(h, chan, length, speed)
     }
 }
 

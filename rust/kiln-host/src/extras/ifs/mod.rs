@@ -142,10 +142,10 @@ pub trait Backend {
         let _ = (h, chan, length, speed);
         Err(prim::serial_np())
     }
-    /// IFS._push after its _track (length resolved)
+    /// IFS._push after its _track (length and speed resolved)
     #[optimize(size)]
-    fn push(&self, h: &mut Host, chan: i64, length: f64) -> Result<(), OpError> {
-        let _ = (h, chan, length);
+    fn push(&self, h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
+        let _ = (h, chan, length, speed);
         Err(prim::serial_np())
     }
 }
@@ -292,7 +292,10 @@ fn cmd_tool(h: &mut Host, gcmd: &mut GCodeCommand, tool: usize) -> CResult {
     if !s.tools().contains(&tool) {
         return Err(cerr(format!("T{tool}: the IFS has {} channels (T0-T{})", s.count, s.count - 1)));
     }
-    let slot = s.tool_map[tool];
+    // The file's first line: this print's map, as T0-T3 get it from
+    // printer.ifs
+    h.ifs_catch_print_start(h.monotonic()).map_err(cerr)?;
+    let slot = ifs(h).tool_map[tool];
     ops::tool_change(h, gcmd, slot)
 }
 
@@ -1005,6 +1008,9 @@ fn cmd_map_tool(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     // A mapping command can be the first line of an SD print. Resolve the
     // automatic map before applying it, not at the next status read.
     h.ifs_catch_print_start(h.monotonic()).map_err(cerr)?;
+    if matches!(ifs(h).print_state.as_deref(), Some("printing" | "paused")) {
+        h.ifs_look_shared();
+    }
     if gcmd.get_int("RESET", Some(Some(0)), Check::NONE)?.unwrap() != 0 {
         let s = ifs(h);
         s.tool_map = s.channels().collect();
@@ -1039,6 +1045,7 @@ mod mapping_tests {
     use super::*;
     use crate::printer::{LiveStart, StartConfig, StartError};
 
+    #[optimize(size)]
     fn test_host(name: &str) -> (Host, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("kiln-ifs-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1071,6 +1078,7 @@ mod mapping_tests {
     }
 
     #[test]
+    #[optimize(size)]
     fn explicit_map_survives_the_first_status_read_of_a_print() {
         let (mut h, dir) = test_host("explicit-map");
         let s = ifs(&mut h);
@@ -1089,6 +1097,7 @@ mod mapping_tests {
     }
 
     #[test]
+    #[optimize(size)]
     fn automatic_map_reads_sd_metadata_and_allows_explicit_override() {
         let (mut h, dir) = test_host("automatic-map");
         std::fs::write(dir.join("palette.gcode"),
@@ -1120,6 +1129,7 @@ mod mapping_tests {
     }
 
     #[test]
+    #[optimize(size)]
     fn shared_near_white_map_still_allows_explicit_override() {
         let (mut h, dir) = test_host("near-white-map");
         let path = dir.join("white-gray.gcode");
@@ -1149,6 +1159,7 @@ mod mapping_tests {
     }
 
     #[test]
+    #[optimize(size)]
     fn no_loaded_slots_does_not_change_the_map() {
         let (mut h, dir) = test_host("empty-map");
         ifs(&mut h).tool_map = vec![4, 3, 2, 1];

@@ -7,6 +7,7 @@
 // https://www.w3.org/TR/css-color-4/#binsearch
 const MAX_EXTRA_DISTANCE: f64 = 0.02;
 
+#[optimize(size)]
 pub(super) fn color_oklab(rgb: (i64, i64, i64)) -> [f64; 3] {
     // Public-domain matrices: https://bottosson.github.io/posts/oklab/
     let linear = |x: i64| {
@@ -24,8 +25,22 @@ pub(super) fn color_oklab(rgb: (i64, i64, i64)) -> [f64; 3] {
     ]
 }
 
+// How much a difference in hue or saturation (a, b) counts next to one in
+// lightness. Plain Oklab (1) takes a wrong hue of the right lightness when no
+// loaded colour is close: sky blue for green, dark green for dark red.
+const HUE_WEIGHT: f64 = 1.5;
+
+/// Distance of two color_oklab values; ifs.py's slot_costs does the same
+/// float operations in the same order.
+#[optimize(size)]
+pub(super) fn color_difference(x: [f64; 3], y: [f64; 3]) -> f64 {
+    let (dl, da, db) = (x[0] - y[0], HUE_WEIGHT * (x[1] - y[1]), HUE_WEIGHT * (x[2] - y[2]));
+    (dl * dl + da * da + db * db).sqrt()
+}
+
 /// Prefer distinct slots only when every tool stays close to its own best
 /// match. None means keep the nearest individual matches, including sharing.
+#[optimize(size)]
 pub(super) fn bounded_assignment(costs: &[Vec<f64>]) -> Option<Vec<usize>> {
     let bounded: Vec<Vec<f64>> = costs.iter().map(|row| {
         let nearest = row.iter().copied().fold(f64::INFINITY, f64::min);
@@ -39,6 +54,7 @@ pub(super) fn bounded_assignment(costs: &[Vec<f64>]) -> Option<Vec<usize>> {
 /// Minimum-cost distinct column per row, or None if impossible.
 /// Rectangular Hungarian algorithm, O(rows^2 * columns), at most 16 tools.
 /// Infinite cost forbids a material mismatch; ascending columns break ties.
+#[optimize(size)]
 fn minimum_assignment(costs: &[Vec<f64>]) -> Option<Vec<usize>> {
     let n = costs.len();
     if n == 0 {
@@ -107,6 +123,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[optimize(size)]
     fn oklab_reference_values() {
         for (rgb, expected) in [
             ((0, 0, 0), [0., 0., 0.]),
@@ -121,6 +138,7 @@ mod tests {
         }
     }
 
+    #[optimize(size)]
     fn brute_cost(costs: &[Vec<f64>], row: usize, used: usize) -> f64 {
         if row == costs.len() {
             return 0.;
@@ -131,6 +149,7 @@ mod tests {
     }
 
     #[test]
+    #[optimize(size)]
     fn assignment_matches_exhaustive_search() {
         assert_eq!(minimum_assignment(&[]), Some(vec![]));
         assert_eq!(minimum_assignment(&[vec![]]), None);
@@ -159,11 +178,21 @@ mod tests {
     }
 
     #[test]
+    #[optimize(size)]
+    fn hue_counts_more_than_lightness() {
+        assert!((color_difference([0.5, 0.1, 0.1], [0.3, 0.1, 0.1]) - 0.2).abs() < 1e-15);
+        assert!((color_difference([0.5, 0.1, 0.1], [0.5, 0.3, 0.1]) - 0.3).abs() < 1e-15);
+        assert!((color_difference([0.5, 0.1, 0.1], [0.5, 0.1, -0.1]) - 0.3).abs() < 1e-15);
+    }
+
+    #[test]
+    #[optimize(size)]
     fn assignment_ties_are_deterministic() {
         assert_eq!(minimum_assignment(&vec![vec![0.; 16]; 16]), Some((0..16).collect()));
     }
 
     #[test]
+    #[optimize(size)]
     fn joint_assignment_only_uses_nearby_alternatives() {
         assert_eq!(bounded_assignment(&[]), Some(vec![]));
         assert_eq!(bounded_assignment(&[vec![]]), None);
@@ -173,6 +202,7 @@ mod tests {
     }
 
     #[test]
+    #[optimize(size)]
     fn extra_distance_budget_is_inclusive() {
         assert_eq!(bounded_assignment(&[vec![0., MAX_EXTRA_DISTANCE], vec![0., MAX_EXTRA_DISTANCE]]), Some(vec![0, 1]));
         let outside = MAX_EXTRA_DISTANCE + 1e-6;

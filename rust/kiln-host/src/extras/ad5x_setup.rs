@@ -203,6 +203,7 @@ pub struct Setup {
     // runtime
     inline: bool,
     abort_requested: bool,
+    steps_run: u32, // until their cleanup is over too
     /// (heater index, the control HeaterOff replaced); None: it was
     /// PID_CALIBRATE's (kept inside the HeaterOff, as its command still
     /// holds it in Python)
@@ -357,6 +358,7 @@ pub fn load_config(p: &mut Printer, config: &ConfigWrapper) -> kiln_config::Resu
             head_how: String::new(),
             inline: false,
             abort_requested: false,
+            steps_run: 0,
             stubbed: Vec::new(),
             held_off: None,
             z_deltas: Vec::new(),
@@ -951,11 +953,33 @@ fn dispatch(h: &mut Host, step: &str, action: &str, params: Vec<(String, String)
 // AD5XSetup._printing
 #[optimize(size)]
 fn printing(h: &mut Host) -> bool {
+    // (an interrupted print being continued heats and homes before its file
+    // runs)
+    if h.pkg_r.resume.as_ref().is_some_and(|r| r.resuming) {
+        return true;
+    }
     if h.pstats.is_none() {
         return false;
     }
     let ps = status_of(h, "print_stats");
     matches!(key(&ps, "state"), Some(PyVal::Str(s)) if BUSY_STATES.contains(&s.as_str()))
+}
+
+/// AD5XSetup.print_refusal: why no print may start now (its do_resume and
+/// RESUME_INTERRUPTED ask), None when one may
+#[optimize(size)]
+pub fn print_refusal(h: &mut Host) -> Option<String> {
+    let s = h.pkg_s.setup.as_ref()?;
+    if s.steps_run == 0 {
+        return None;
+    }
+    if s.abort_requested || !(s.state == "running" || s.state == "waiting_user") {
+        return Some(format!("The setup step '{}' is still stopping. Start the print again in a moment", s.step));
+    }
+    if s.prompt == Some("clear_bed") {
+        return Some("No print can start yet: the setup's test print is still on the bed. Remove it and continue the setup (or send SETUP_WIZARD_STEP ACTION=accept in the console), then start the print again".into());
+    }
+    Some(format!("No print can start while the setup step '{}' runs, it would go on during the print. Finish the step or press Abort there (or send SETUP_WIZARD_STEP ACTION=abort in the console), then start the print again", s.step))
 }
 
 // AD5XSetup._start
@@ -1006,6 +1030,7 @@ fn start(h: &mut Host, step: &str, params: Vec<(String, String)>, inline: bool) 
     s.prompt = None;
     s.step_started = started;
     set(h, Some("Starting"), Some(0.));
+    st(h).steps_run += 1;
     if inline {
         run_step(h, step, &params, true);
         let s = st(h);
@@ -1031,6 +1056,13 @@ fn wall_time() -> f64 {
 // AD5XSetup._run_step
 #[optimize(size)]
 fn run_step(h: &mut Host, step: &str, params: &[(String, String)], inline: bool) {
+    do_step(h, step, params, inline);
+    st(h).steps_run -= 1;
+}
+
+// AD5XSetup._do_step
+#[optimize(size)]
+fn do_step(h: &mut Host, step: &str, params: &[(String, String)], inline: bool) {
     st(h).inline = inline;
     let r: SR<()> = (|| {
         if MOVE_STEPS.contains(&step) {

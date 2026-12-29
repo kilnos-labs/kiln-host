@@ -348,6 +348,47 @@ pub fn pull_tube_left(h: &mut Host, new: i64, head: Option<bool>) -> Result<(), 
     .into())
 }
 
+// IFS._clear_way: slot chan's first load try failed and it is backed off:
+// pull the strands that may be in its way (in_the_way) back as far as a
+// pre-feed that reaches the toolhead does, then select chan again. One that
+// doesn't move stays marked: the load's error names it
+#[optimize(size)]
+pub fn clear_way(h: &mut Host, chan: i64) -> Result<(), OpError> {
+    let slots = ifs(h).in_the_way(chan);
+    for &slot in &slots {
+        h.respond_info(
+            &format!("IFS: slot {slot}'s filament may be in the way where the tubes meet (its pre-feed ended about there): pulling it back"),
+            true,
+        );
+        let what = format!("pull slot {slot} back");
+        let r = (|| {
+            prim::select(h, slot)?;
+            prim::track(h, Some("unloading"), Some("unloading"), Some(slot));
+            let c = &ifs(h).cfg;
+            let back = if c.prefeed_backoff != 0. { c.prefeed_backoff } else { c.backoff_length };
+            let speed = c.unload_speed;
+            find::lane_move(h, slot, -back, speed, &what)
+        })();
+        match r {
+            Ok(()) => ifs(h).prefeed_short &= !(1 << (slot - 1)),
+            Err(e) if e.ifs().is_some() && !e.not_ported() && !ifs(h).stop_requested => {
+                log::info(&format!("ifs: {what}: {}", ops::op_text(&e)));
+                if !ifs(h).is_mcu_mode {
+                    super::serial::request(h, super::serial::fcode::RESET)?;
+                    let t = ifs(h).cfg.select_timeout;
+                    super::stock::wait_ready_ex(h, t, &what, true)?;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !slots.is_empty() {
+        prim::select(h, chan)?;
+        prim::track(h, Some("feeding"), Some("loading"), Some(chan));
+    }
+    Ok(())
+}
+
 // IFS._tube_way_out: what to do about a strand in the tube above the
 // toolhead (slot 0: not known whose). IFS_FIND_HEAD_SLOT is refused in a
 // print and a pause
@@ -385,12 +426,12 @@ pub fn hand_in_print(h: &mut Host) -> bool {
 }
 
 // IFS._refuse_printing: taking the filament out of the toolhead by hand
-// while a print runs
+// while a print runs (`what`: "without filament"; a load: with another's)
 #[optimize(size)]
-pub fn refuse_printing(h: &mut Host, cmd: &str) -> CResult {
+pub fn refuse_printing(h: &mut Host, cmd: &str, what: &str) -> CResult {
     if hand_in_print(h) {
         return Err(cerr(format!(
-            "{cmd}: refused while a print runs, it would go on without filament. Pause the print first (PAUSE), then send it again"
+            "{cmd}: refused while a print runs, it would go on {what}. Pause the print first (PAUSE), then send it again"
         )));
     }
     Ok(())

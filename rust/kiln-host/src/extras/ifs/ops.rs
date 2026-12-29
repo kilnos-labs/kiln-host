@@ -13,7 +13,8 @@ use kiln_motion::CommandError;
 use kiln_serial::log;
 use kiln_template::value::Value;
 
-use super::model::{self, IfsError, PRIME_AT_PRINT_MARGIN, PURGE_OUT_MARGIN};
+use super::mcu;
+use super::model::{self, IfsError, PRIME_AT_PRINT_MARGIN, PURGE_OUT_MARGIN, WHEEL_STILL, WHEEL_TURNS};
 use super::prim::{self, fmt, OpError};
 use super::run::{self, Fail, Opts};
 use super::state::{self, ifs};
@@ -360,8 +361,12 @@ pub(super) fn unload_len(h: &mut Host, chan: i64, length: Option<f64>) -> Result
     // self._tube_speed(): self.tuned['speed'] or self.retract_speed
     let tube_speed = s.tuned.speed.filter(|v| *v != 0.).unwrap_or(s.cfg.retract_speed);
     if tube != 0. {
+        let turned = mcu && mcu::wheel_span(h) >= WHEEL_TURNS;
         prim::unload_start(h, chan, tube, tube_speed, None, false)?;
         prim::wait_ready(h, ut, &what)?;
+        if turned && mcu::wheel_span(h) < WHEEL_STILL {
+            mcu::check_pulled(h, chan, tube, tube_speed, &what)?;
+        }
     }
     Ok(cleared)
 }
@@ -385,12 +390,12 @@ fn nozzle_scale(h: &mut Host) -> f64 {
 // steps, the head sensor checked before each and at the end. The finish
 // length for purge_gcode
 #[optimize(size)]
-fn sensor_purge(h: &mut Host, chan: i64) -> Result<f64, OpError> {
+fn sensor_purge(h: &mut Host, chan: i64, ps: f64) -> Result<f64, OpError> {
     let what = format!("purge channel {chan}");
     let scale = nozzle_scale(h);
-    let (confirm, pstep, ps, finish) = {
+    let (confirm, pstep, finish) = {
         let c = &ifs(h).cfg;
-        (c.purge_confirm, c.purge_step, c.push_speed, c.purge_finish)
+        (c.purge_confirm, c.purge_step, c.purge_finish)
     };
     let total = confirm * scale;
     let mut done = 0.;
@@ -443,6 +448,63 @@ fn purge_rounds(h: &mut Host, old: i64, new: i64) -> (i64, Option<i64>) {
     }
 }
 
+// IFS._slot_is: (slot, type, colour)
+#[optimize(size)]
+fn slot_is(s: &state::Ifs, chan: i64) -> (i64, Option<String>, Option<String>) {
+    let m = &s.materials[(chan - 1) as usize];
+    (chan, m.mtype.clone(), m.color.clone())
+}
+
+// IFS._color_plan (purge_by_color): the change's purge as (push mm, flush
+// mm) per round, or why it is the usual rounds of push_length + flush
+#[optimize(size)]
+fn color_plan(h: &mut Host, old: i64, new: i64, flush: f64, usual: f64) -> Result<Vec<(f64, f64)>, String> {
+    let s = ifs(h);
+    if s.first_purge {
+        return Err("the print's first colour".into());
+    }
+    if old == 0 {
+        return Err("what is in the nozzle isn't known".into());
+    }
+    if old == new {
+        return Err("the same slot again".into());
+    }
+    let (a, b) = (&s.materials[(old - 1) as usize], &s.materials[(new - 1) as usize]);
+    let mut rgb = Vec::new();
+    for (chan, m) in [(old, a), (new, b)] {
+        match m.color.as_deref().and_then(model::parse_color) {
+            Some(c) if m.mtype.as_ref().is_some_and(|t| !t.is_empty()) => rgb.push(c),
+            _ => {
+                let what = if m.color.as_ref().is_some_and(|c| !c.is_empty()) { "material" } else { "colour" };
+                return Err(format!("slot {chan} has no {what} set"));
+            }
+        }
+    }
+    if a.mtype != b.mtype {
+        return Err(format!("{} after {}", b.mtype.as_deref().unwrap_or(""), a.mtype.as_deref().unwrap_or("")));
+    }
+    let c = &s.cfg;
+    model::color_plan(model::flush_volume(rgb[0], rgb[1]), c.purge_multiplier, c.purge_head_length, c.push_length, flush, usual)
+        .ok_or_else(|| "these colours need it".into())
+}
+
+// IFS._purge_speed: speed (push_speed or flush_speed), or what
+// purge_flow_<type> of the two slots' materials gives
+#[optimize(size)]
+fn purge_speed(h: &mut Host, old: i64, new: i64, speed: f64) -> f64 {
+    let s = ifs(h);
+    if s.cfg.purge_flows.is_empty() {
+        return speed;
+    }
+    let of = |c: i64| {
+        let t = if c != 0 { s.materials[(c - 1) as usize].mtype.as_ref() } else { None };
+        t.and_then(|t| s.cfg.purge_flows.iter().rev().find(|(k, _)| k == t)).map_or(speed, |(_, f)| model::flow_speed(*f))
+    };
+    let best = kiln_motion::py::min2(of(old), of(new));
+    let smallest = s.cfg.purge_nozzle - 1e-6;
+    if nozzle_scale(h) * 0.4 < smallest { kiln_motion::py::min2(best, speed) } else { best }
+}
+
 // IFS._purge_mode: purge_mode_variable's save variable as a number
 #[optimize(size)]
 pub(super) fn purge_mode(h: &mut Host) -> Option<i64> {
@@ -470,6 +532,7 @@ fn swap_purges(h: &mut Host, gcmd: &GCodeCommand) -> Result<bool, CommandError> 
     // Any swap ends the wait for the first load, one in a pause too; a swap
     // from layer 1 on is never the first load
     let first = std::mem::take(&mut ifs(h).first_swap_pending);
+    ifs(h).first_purge = false;
     if first && h.ifs_in_print() && current_layer(h) < 1 {
         if purge.is_none() && purge_mode(h) == Some(0) {
             // Mode 0: the slicer's prime tower does the purge. Mode 2's
@@ -478,6 +541,7 @@ fn swap_purges(h: &mut Host, gcmd: &GCodeCommand) -> Result<bool, CommandError> 
             return Ok(false);
         }
         log::info("ifs: first tool load of the print: purging");
+        ifs(h).first_purge = true;
         return Ok(true);
     }
     if let Some(p) = purge {
@@ -737,6 +801,13 @@ struct SwapArgs {
 // toolhead), the load of NEW, then the purge rounds or the prime
 #[optimize(size)]
 fn swap(h: &mut Host, old: i64, new: i64, a: SwapArgs) -> Result<(), OpError> {
+    // The slot whose filament is in the nozzle, for the purge length and
+    // speed: only after a purge that went to its end, and not when the slot
+    // was given another colour or material since, nor one adopted
+    let s = ifs(h);
+    let nozzle = s.nozzle.take();
+    let kept = old != 0 && nozzle == Some(slot_is(s, old));
+    let known = if kept && s.channel_source != "adopted" { old } else { 0 };
     if old != 0 {
         prim::track(h, Some("cutting"), Some("unloading"), Some(old));
     } else {
@@ -804,6 +875,7 @@ fn swap(h: &mut Host, old: i64, new: i64, a: SwapArgs) -> Result<(), OpError> {
     let mut flush = a.flush;
     let mut rounds = a.rounds;
     let s = ifs(h);
+    let by_color = s.cfg.purge_by_color && flush.is_none() && rounds.is_none() && !s.cfg.sensor_purge;
     if flush.is_none()
         && let Some(f) = s.tuned.flush
     {
@@ -819,28 +891,53 @@ fn swap(h: &mut Host, old: i64, new: i64, a: SwapArgs) -> Result<(), OpError> {
     }
     let vol_s = vol.map_or("None".to_string(), |v| v.to_string());
     log::info(&format!("ifs: swap {old} -> {new}, flush volume {vol_s}, {rounds} rounds of {} mm", kiln_py::fmt_f(flush, 0)));
-    for rnd in 1..=rounds {
+    let push_length = ifs(h).cfg.push_length;
+    let mut plan = None;
+    if by_color {
+        let usual = rounds as f64 * (push_length + flush);
+        let usual_s = kiln_py::fmt_f(usual, 0);
+        let msg = match color_plan(h, known, new, flush, usual) {
+            Err(why) => format!("IFS: purge {usual_s} mm, the full length: {why}"),
+            Ok(p) => {
+                let mm = kiln_py::fmt_f(p.iter().map(|(p, f)| p + f).sum(), 0);
+                plan = Some(p);
+                format!("IFS: purge {mm} mm for slot {old} to {new} by colour ({usual_s} mm without purge_by_color)")
+            }
+        };
+        h.respond_info(&msg, true);
+    }
+    ifs(h).first_purge = false;
+    let plan = plan.unwrap_or_else(|| vec![(push_length, flush); rounds.max(0) as usize]);
+    let rounds = plan.len() as i64;
+    let (ps, fs) = {
+        let c = &ifs(h).cfg;
+        (c.push_speed, c.flush_speed)
+    };
+    let ps = purge_speed(h, known, new, ps);
+    let fs = purge_speed(h, known, new, fs);
+    for (rnd, (push, flush)) in (1..).zip(plan) {
         prim::track(h, Some("purging"), Some("loading"), Some(new));
         let mut p = old_new(old, new);
         p.extend([("ROUND", Param::I(rnd)), ("ROUNDS", Param::I(rounds))]);
         template(h, T_PURGE_START, p)?;
         wait_moves(h);
         ensure_hot(h)?;
-        if ifs(h).cfg.push_length != 0. {
-            prim::push(h, new, None)?;
+        if push != 0. {
+            prim::push(h, new, push, ps)?;
         }
         prim::release(h, new)?;
         set_channel_moved(h, new, true)?;
         // The extruder purges (the IFS has let go)
         prim::track(h, Some("purging"), Some("loading"), Some(new));
-        let fs = ifs(h).cfg.flush_speed;
-        let fl = if ifs(h).cfg.sensor_purge { sensor_purge(h, new)? } else { flush };
+        let fl = if ifs(h).cfg.sensor_purge { sensor_purge(h, new, ps)? } else { flush };
         let mut p = old_new(old, new);
         p.extend([("ROUND", Param::I(rnd)), ("ROUNDS", Param::I(rounds)), ("FLUSH", Param::F(fl)), ("FLUSH_SPEED", Param::F(fs))]);
         template(h, T_PURGE, p)?;
         wait_moves(h);
         prim::clear_inserted(h, new)?;
     }
+    let s = ifs(h);
+    s.nozzle = Some(slot_is(s, new));
     template(h, T_AFTER, old_new(old, new))?;
     ifs(h).swap_open = None;
     Ok(())
@@ -887,11 +984,11 @@ fn purge_out_strand(h: &mut Host, old: i64, new: i64) -> Result<f64, OpError> {
         // Up into the extruder first, with the new strand behind it: the gap
         // between them, then as a load does
         prim::select(h, old)?;
-        let (gap, pl) = (ifs(h).end_gap, ifs(h).cfg.push_length);
+        let (gap, pl, ps) = (ifs(h).end_gap, ifs(h).cfg.push_length, ifs(h).cfg.push_speed);
         if gap > 0. {
-            prim::push(h, old, Some(gap))?;
+            prim::push(h, old, gap, ps)?;
         }
-        prim::push(h, old, None)?;
+        prim::push(h, old, pl, ps)?;
         prim::release(h, old)?;
         ifs(h).end_loose = false;
         done = pl;
@@ -963,7 +1060,8 @@ fn prime(h: &mut Host, old: i64, new: i64, at_print: bool, compensation: f64) ->
     wait_moves(h);
     ensure_hot(h)?;
     if insert_length != 0. {
-        prim::push(h, new, Some(insert_length))?;
+        let ps = ifs(h).cfg.push_speed;
+        prim::push(h, new, insert_length, ps)?;
     }
     prim::release(h, new)?;
     set_channel_moved(h, new, true)?;
@@ -1053,6 +1151,7 @@ fn eject(h: &mut Host, chan: i64) -> Result<(), OpError> {
     if chan == s.tube_left {
         s.tube_left = 0;
     }
+    s.prefeed_short &= !(1 << (chan - 1));
     prim::release(h, chan)
 }
 
@@ -1143,7 +1242,7 @@ pub fn command(h: &mut Host, name: &str, gcmd: &mut GCodeCommand) -> Option<CRes
     h.pkg_i.ifs.as_ref()?;
     Some(match name {
         "IFS_SWAP" => cmd_swap(h, gcmd, "CHANNEL"),
-        "IFS_LOAD" => cmd_swap(h, gcmd, "SLOT"),
+        "IFS_LOAD" => super::strand::refuse_printing(h, "IFS_LOAD", "with this slot's filament").and_then(|()| cmd_swap(h, gcmd, "SLOT")),
         "IFS_UNLOAD" => cmd_unload(h, gcmd),
         "IFS_EJECT" => cmd_eject(h, gcmd),
         "IFS_PREFEED" => cmd_prefeed(h, gcmd),
@@ -1165,7 +1264,7 @@ fn cmd_swap(h: &mut Host, gcmd: &mut GCodeCommand, name: &str) -> CResult {
 // may be a guess)
 #[optimize(size)]
 fn cmd_unload(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
-    super::strand::refuse_printing(h, "IFS_UNLOAD")?;
+    super::strand::refuse_printing(h, "IFS_UNLOAD", "without filament")?;
     super::strand::settle_strand_open(h)?;
     h.ifs_refuse_blocked()?;
     let loaded = ifs(h).channel;
@@ -1187,7 +1286,7 @@ fn cmd_eject(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let slot = get_channel(h, gcmd, "SLOT")?;
     super::strand::settle_strand_open(h)?;
     if slot == ifs(h).channel {
-        super::strand::refuse_printing(h, "IFS_EJECT")?;
+        super::strand::refuse_printing(h, "IFS_EJECT", "without filament")?;
         let home = require_homed(h, gcmd)?;
         let opts = Opts { op: "eject", target: slot, home, ..Opts::default() };
         return with_heat(h, gcmd, &[slot], opts, move |h| {

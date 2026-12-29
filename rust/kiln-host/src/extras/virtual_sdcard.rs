@@ -691,8 +691,11 @@ impl Host {
         }
     }
 
-    /// do_resume()
+    /// do_resume(), with ad5x_setup's check in front (its _handle_ready)
     pub fn sd_do_resume(&mut self) -> CResult {
+        if let Some(refusal) = super::ad5x_setup::print_refusal(self) {
+            return Err(cerr(refusal));
+        }
         if self.vsd().work_timer.is_some() {
             return Err(cerr("SD busy"));
         }

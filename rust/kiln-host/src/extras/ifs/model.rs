@@ -70,6 +70,15 @@ pub const PRINT_END_STATES: [&str; 4] = ["complete", "cancelled", "error", "stan
 pub const PRIME_AT_PRINT_MARGIN: f64 = 5.;
 pub const RECONNECT_INTERVAL: f64 = 10.;
 pub const MCU_FEED_STEP_TIME: f64 = 0.5;
+/// ifs.WHEEL_TURNS, WHEEL_STILL (raw counts), WHEEL_REPORT (s), WHEEL_STEP
+/// (mm): a slot's magnet wheel in an unload (mcu.rs check_pulled)
+pub const WHEEL_TURNS: f64 = 600.;
+pub const WHEEL_STILL: f64 = 100.;
+pub const WHEEL_REPORT: f64 = 0.3;
+pub const WHEEL_STEP: f64 = 3.5;
+/// ifs.SHARED_WARN_TIME: "both use slot n" waits this long for the file's
+/// own map lines
+pub const SHARED_WARN_TIME: f64 = 1.;
 pub const RUNOUT_SETTLE_TIME: f64 = 2.;
 /// ifs.MISSED_POLLS: so many idle status polls in a row without an answer:
 /// not connected until the next answer
@@ -104,6 +113,13 @@ pub const FIND_RESULTS: [&str; 5] = ["found", "pick", "tube", "none", "error"];
 /// ifs.TUNE_SPEEDS, TUNE_TUBE_STEPS, TUNE_VARS
 pub const TUNE_SPEEDS: [f64; 10] = [300., 600., 900., 1200., 1500., 1800., 2100., 2400., 2700., 3000.];
 pub const TUNE_TUBE_STEPS: [f64; 4] = [70., 50., 35., 25.];
+/// mm2 of 1.75 mm filament: mm3 (flush volume, flow) to mm
+pub const FILAMENT_AREA: f64 = 2.405;
+/// purge_by_color: the least mm after the new colour has reached the nozzle
+const PURGE_COLOR_MIN: f64 = 20.;
+/// No single push or flush shorter than this
+const PURGE_MIN_PIECE: f64 = 15.;
+
 pub const TUNE_VARS: [&str; 4] = ["ifs_speed", "ifs_unload_dist", "ifs_tube_unload", "ifs_flush"];
 
 // ifs.load_dist_var: the save variable of a channel's tuned load distance
@@ -272,6 +288,32 @@ pub fn flush_volume_raw(old: (i64, i64, i64), new: (i64, i64, i64)) -> f64 {
     let hs_flush = 230. * hs_dist;
     // Third side of a triangle with a 120 degree angle between the two terms
     (kiln_motion::py::pow2(hs_flush) + kiln_motion::py::pow2(lumi_flush) + hs_flush * lumi_flush).sqrt()
+}
+
+/// _color_plan's lengths: the purge of a change whose colours need vol, as
+/// (push mm, flush mm) per round of at most (push, flush); None when it
+/// wouldn't be less than usual
+#[optimize(size)]
+pub fn color_plan(vol: i64, multiplier: f64, head: f64, push: f64, flush: f64, usual: f64) -> Option<Vec<(f64, f64)>> {
+    let mut left = (head + kiln_motion::py::max2(vol as f64 * multiplier / FILAMENT_AREA, PURGE_COLOR_MIN)).ceil();
+    let sum = |plan: &[(f64, f64)]| plan.iter().map(|(p, f)| p + f).sum::<f64>();
+    let mut plan = Vec::new();
+    while left > 0. && sum(&plan) < usual {
+        let mut piece = |limit: f64| {
+            let p = if left > 0. { kiln_motion::py::min2(kiln_motion::py::max2(left, PURGE_MIN_PIECE), limit) } else { 0. };
+            left -= p;
+            p
+        };
+        let round = (piece(push), piece(flush));
+        plan.push(round);
+    }
+    if sum(&plan) >= usual { None } else { Some(plan) }
+}
+
+/// purge_flow_<type> (mm3/s) as mm/min of filament, whole
+#[optimize(size)]
+pub fn flow_speed(flow: f64) -> f64 {
+    (flow * 60. / FILAMENT_AREA).floor()
 }
 
 // ifs.flush_volume: purge volume for a colour change (60..800)
@@ -542,6 +584,25 @@ mod tests {
         // "stock quirk: black->white 1 round (60, as recorded)"
         assert_eq!(flush_volume(stock_color_quirk((255, 0, 0)), stock_color_quirk((0, 0, 255))), 661);
         assert_eq!(flush_volume(stock_color_quirk((0, 0, 0)), stock_color_quirk((255, 255, 255))), 60);
+    }
+
+    // test_ifs.py 5d (purge_by_color, purge_flow_<type>)
+    #[test]
+    #[optimize(size)]
+    fn color_plan_as_python() {
+        let plan = |a, b, push: f64, flush: f64, usual| color_plan(flush_volume(a, b), 0.7, 85., push, flush, usual);
+        let (w, k, r, b) = ((255, 255, 255), (0, 0, 0), (255, 0, 0), (0, 0, 255));
+        assert_eq!(plan(w, k, 90., 90., 180.), Some(vec![(90., 18.)]));
+        assert_eq!(plan(k, w, 90., 90., 360.), Some(vec![(90., 90.), (68., 0.)]));
+        assert_eq!(plan(r, b, 90., 90., 180.), Some(vec![(90., 64.)]));
+        assert_eq!(plan(r, r, 90., 90., 180.), Some(vec![(90., 15.)]));
+        assert_eq!(plan(k, w, 90., 45., 135.), None);
+        assert_eq!(plan(k, w, 90., 200., 290.), Some(vec![(90., 158.)]));
+        assert_eq!(plan(w, k, 45., 90., 135.), Some(vec![(45., 63.)]));
+        assert_eq!(plan(w, k, 90., 0., 270.), Some(vec![(90., 0.), (18., 0.)]));
+        assert_eq!(plan(w, k, 0., 0., 0.), None);
+        assert_eq!(color_plan(559, 3., 85., 90., 90., 360.), None);
+        assert_eq!((flow_speed(19.), flow_speed(5.), flow_speed(12.5)), (474., 124., 311.));
     }
 
     #[test]

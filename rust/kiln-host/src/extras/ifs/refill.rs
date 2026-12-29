@@ -416,6 +416,7 @@ pub fn prefeed_channel(h: &mut Host, chan: i64) -> Result<(), OpError> {
     }
     prim::select(h, chan)?;
     prim::track(h, Some("feeding"), Some("loading"), Some(chan));
+    ifs(h).prefeed_short |= 1 << (chan - 1);
     let (pl, ps, lt, pi, st, pb, ut) = {
         let c = &ifs(h).cfg;
         (c.prefeed_length, c.prefeed_speed, c.load_timeout, c.poll_interval, c.select_timeout, c.prefeed_backoff, c.unload_timeout)
@@ -459,6 +460,7 @@ pub fn prefeed_channel(h: &mut Host, chan: i64) -> Result<(), OpError> {
             prim::wait_ready(h, ut, &what)?;
             Ok(())
         })?;
+        ifs(h).prefeed_short &= !(1 << (chan - 1));
     }
     prim::clear_inserted(h, chan)?;
     prim::release(h, chan)
@@ -470,6 +472,7 @@ pub fn prefeed_channel(h: &mut Host, chan: i64) -> Result<(), OpError> {
 fn prefeed_channel_mcu(h: &mut Host, chan: i64, use_head: bool, what: &str) -> Result<(), OpError> {
     if !use_head {
         // On Klipper firmware only the toolhead sensor can end this feed
+        ifs(h).prefeed_short &= !(1 << (chan - 1));
         prim::clear_inserted(h, chan)?;
         h.respond_info(&format!("IFS: channel {chan} not pre-fed: the toolhead sensor can't see it (filament in the toolhead, or no head_sensor)"), true);
         return Ok(());
@@ -480,6 +483,7 @@ fn prefeed_channel_mcu(h: &mut Host, chan: i64, use_head: bool, what: &str) -> R
         let c = &ifs(h).cfg;
         (c.prefeed_length, c.prefeed_speed, c.load_timeout, c.prefeed_backoff)
     };
+    ifs(h).prefeed_short |= 1 << (chan - 1);
     let (fed, reached) = mcu::mcu_feed(h, pl, ps, Stop::HeadPresent, what, lt, false)?;
     log::info(&format!(
         "ifs: {what}: fed {} mm, {}",
@@ -488,6 +492,7 @@ fn prefeed_channel_mcu(h: &mut Host, chan: i64, use_head: bool, what: &str) -> R
     ));
     if reached && pb != 0. {
         super::strand::prefeed_back(h, chan, fed, |h, length| prim::unload_start(h, chan, length, ps, None, false))?;
+        ifs(h).prefeed_short &= !(1 << (chan - 1));
     }
     prim::clear_inserted(h, chan)?;
     prim::release(h, chan)

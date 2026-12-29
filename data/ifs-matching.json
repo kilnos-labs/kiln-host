@@ -464,5 +464,125 @@
       1,
       2
     ]
+  },
+  {
+    "name": "green_takes_bright_green_not_sky_blue",
+    "slot_types": [
+      "PLA",
+      "PLA"
+    ],
+    "slot_colours": [
+      "#00FF00",
+      "#56B7E6"
+    ],
+    "types": [
+      "PLA"
+    ],
+    "colours": [
+      "#00AE42"
+    ],
+    "expected": [
+      1
+    ]
+  },
+  {
+    "name": "dark_red_takes_red_not_dark_green",
+    "slot_types": [
+      "PLA",
+      "PLA"
+    ],
+    "slot_colours": [
+      "#FF0000",
+      "#164B35"
+    ],
+    "types": [
+      "PLA"
+    ],
+    "colours": [
+      "#8B0000"
+    ],
+    "expected": [
+      1
+    ]
+  },
+  {
+    "name": "light_blue_takes_white_not_light_pink",
+    "slot_types": [
+      "PLA",
+      "PLA"
+    ],
+    "slot_colours": [
+      "#FFFFFF",
+      "#F8B8C8"
+    ],
+    "types": [
+      "PLA"
+    ],
+    "colours": [
+      "#89DCF8"
+    ],
+    "expected": [
+      1
+    ]
+  },
+  {
+    "name": "red_takes_black_not_bright_green",
+    "slot_types": [
+      "PLA",
+      "PLA"
+    ],
+    "slot_colours": [
+      "#000000",
+      "#00FF00"
+    ],
+    "types": [
+      "PLA"
+    ],
+    "colours": [
+      "#C12E1F"
+    ],
+    "expected": [
+      1
+    ]
+  },
+  {
+    "name": "brown_takes_black_not_bright_green",
+    "slot_types": [
+      "PLA",
+      "PLA"
+    ],
+    "slot_colours": [
+      "#000000",
+      "#00FF00"
+    ],
+    "types": [
+      "PLA"
+    ],
+    "colours": [
+      "#9D432C"
+    ],
+    "expected": [
+      1
+    ]
+  },
+  {
+    "name": "dark_gray_takes_black_not_yellow",
+    "slot_types": [
+      "PLA",
+      "PLA"
+    ],
+    "slot_colours": [
+      "#000000",
+      "#FEC600"
+    ],
+    "types": [
+      "PLA"
+    ],
+    "colours": [
+      "#545454"
+    ],
+    "expected": [
+      1
+    ]
   }
 ]

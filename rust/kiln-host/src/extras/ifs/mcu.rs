@@ -12,13 +12,28 @@ use std::collections::VecDeque;
 use kiln_motion::py::{max2, min2};
 use kiln_serial::log;
 
-use super::model::{self, IfsError, MCU_FEED_STEP_TIME, STATE_READY, UNIT_CHANNELS};
+use super::model::{self, IfsError, MCU_FEED_STEP_TIME, STATE_READY, UNIT_CHANNELS, WHEEL_REPORT, WHEEL_STEP, WHEEL_STILL};
 use super::prim::{self, fmt, run, OpError};
 use super::state::{self, ifs};
 use super::Backend;
 use crate::gcode::{is_internal, CResult};
 use crate::printer::Host;
 use crate::pyval::PyVal;
+
+/// A temperature sensor's reading (raw counts), None without the object
+#[optimize(size)]
+fn read(h: &mut Host, name: &str) -> Result<Option<f64>, IfsError> {
+    let t = h.monotonic();
+    match h.get_status(name, t) {
+        Some(Ok(st)) => Ok(Some(match state::status_get(&st, "temperature") {
+            Some(PyVal::Float(f)) => *f,
+            Some(PyVal::Int(i)) => *i as f64,
+            _ => 2048.0,
+        })),
+        _ if h.printer.has_object(name) => Err(IfsError::not_ported(&format!("the status of '{name}'"))),
+        _ => Ok(None),
+    }
+}
 
 /// MCU mode (the IFS on Klipper firmware)
 pub struct McuBackend;
@@ -39,18 +54,6 @@ impl Backend for McuBackend {
         let mut stall_counts = vec![0i128; 4];
         for idx in 0..UNIT_CHANNELS as usize {
             let chan = idx + 1;
-            let read = |h: &mut Host, name: &str| -> Result<Option<f64>, IfsError> {
-                let t = h.monotonic();
-                match h.get_status(name, t) {
-                    Some(Ok(st)) => Ok(Some(match state::status_get(&st, "temperature") {
-                        Some(PyVal::Float(f)) => *f,
-                        Some(PyVal::Int(i)) => *i as f64,
-                        _ => 2048.0,
-                    })),
-                    _ if h.printer.has_object(name) => Err(IfsError::not_ported(&format!("the status of '{name}'"))),
-                    _ => Ok(None),
-                }
-            };
             if let Some(temp) = read(h, &format!("temperature_sensor ifs_spool{chan}_inlet"))? {
                 if temp < 900.0 || temp > 3100.0 {
                     silk_mask |= 1 << idx;
@@ -219,6 +222,9 @@ impl Backend for McuBackend {
                         (c.backoff_length, c.unload_speed)
                     };
                     prim::unload_start(h, chan, b, u, None, false)?;
+                    if attempt == 0 {
+                        super::strand::clear_way(h, chan)?;
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -230,11 +236,8 @@ impl Backend for McuBackend {
     // IFS._push, MCU branch: feeder and extruder together, in short moves,
     // so IFS_STOP cuts the push
     #[optimize(size)]
-    fn push(&self, h: &mut Host, _chan: i64, length: f64) -> Result<(), OpError> {
-        let (speed, timeout) = {
-            let c = &ifs(h).cfg;
-            (c.push_speed, c.unload_timeout)
-        };
+    fn push(&self, h: &mut Host, _chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
+        let timeout = ifs(h).cfg.unload_timeout;
         mcu_move(h, length, speed, "push", timeout, true)?;
         let feeder = ifs(h).cfg.feeder_name.clone();
         run(h, &format!("MANUAL_STEPPER STEPPER={feeder} ENABLE=0"))
@@ -317,10 +320,14 @@ pub fn mcu_feed(h: &mut Host, length: f64, speed: f64, stop: Stop, what: &str, t
     let sign = if length < 0. { -1. } else { 1. };
     let total = length.abs();
     let end = h.monotonic() + timeout;
-    ifs(h).mcu_stop_at = None;
+    let s = ifs(h);
+    s.mcu_stop_at = None;
+    s.wheel_seen = None;
+    // Not the first two reports: they may be from the move before
+    let wheel_from = end - timeout + 2. * WHEEL_REPORT;
     let feeder = ifs(h).cfg.feeder_name.clone();
     run(h, &format!("MANUAL_STEPPER STEPPER={feeder} ENABLE=1 SET_POSITION=0"))?;
-    let f = Feed { feeder, speed, speed_mms, step, sign, total, extrude, queued: 0., ends: VecDeque::new() };
+    let f = Feed { feeder, speed, speed_mms, step, sign, total, extrude, wheel_from, queued: 0., ends: VecDeque::new() };
     let r = f.run(h, stop, what, end);
     // finally: what's queued runs anyway
     kiln_motion::toolhead::wait_moves(h);
@@ -336,6 +343,7 @@ struct Feed {
     sign: f64,
     total: f64,
     extrude: bool,
+    wheel_from: f64,
     queued: f64,
     /// (print time it ends, mm at its start, mm at its end)
     ends: VecDeque<(f64, f64, f64)>,
@@ -397,6 +405,9 @@ impl Feed {
             loop {
                 prim::check_stop(h, what)?;
                 let now = h.monotonic();
+                if now >= self.wheel_from {
+                    see_wheel(h)?;
+                }
                 if stop.check(h)? {
                     let at = self.moved_at(h, now);
                     ifs(h).mcu_stop_at = Some(at);
@@ -414,6 +425,63 @@ impl Feed {
             self.ends.pop_front();
         }
     }
+}
+
+// IFS._see_wheel: the selected slot's wheel reading into wheel_seen
+#[optimize(size)]
+fn see_wheel(h: &mut Host) -> Result<(), IfsError> {
+    let name = format!("temperature_sensor ifs_spool{}_stall", ifs(h).mcu_selected);
+    if let Some(now) = read(h, &name)? {
+        let s = ifs(h);
+        s.wheel_seen = Some(s.wheel_seen.map_or((now, now), |(lo, hi)| (min2(lo, now), max2(hi, now))));
+    }
+    Ok(())
+}
+
+// IFS._wheel_span
+#[optimize(size)]
+pub fn wheel_span(h: &mut Host) -> f64 {
+    ifs(h).wheel_seen.map_or(0., |(lo, hi)| hi - lo)
+}
+
+// IFS._check_pulled: slot chan's wheel read the same all through the tube
+// pull: jammed, or a whole turn from one report to the next. Three readings
+// at rest, a third of a turn apart, tell: the same all along is an error, as
+// the stock IFS's stall; a later one differs: the tube pull once more
+#[optimize(size)]
+pub fn check_pulled(h: &mut Host, chan: i64, tube: f64, tube_speed: f64, what: &str) -> Result<(), OpError> {
+    let pull = ifs(h).wheel_seen;
+    let mut seen = pull;
+    let mut i = 0;
+    loop {
+        if i > 0 {
+            let us = ifs(h).cfg.unload_speed;
+            prim::unload_start(h, chan, WHEEL_STEP, us, None, false)?;
+        }
+        // The second report from now was measured at rest
+        let t = h.monotonic() + 2.5 * WHEEL_REPORT;
+        h.pause(t);
+        prim::check_stop(h, what)?;
+        ifs(h).wheel_seen = seen;
+        see_wheel(h)?;
+        seen = ifs(h).wheel_seen;
+        if wheel_span(h) >= WHEEL_STILL || i == 2 {
+            break;
+        }
+        i += 1;
+    }
+    let ((a, b), (c, d)) = (pull.unwrap_or_default(), seen.unwrap_or_default());
+    let f = |v: f64| kiln_py::fmt_f(v, 0);
+    log::info(&format!("ifs: {what}: the wheel read {}-{} in the tube pull, {}-{} with reading {} at rest", f(a), f(b), f(c), f(d), i + 1));
+    if wheel_span(h) < WHEEL_STILL {
+        return Err(IfsError::new(format!("{what}: slot {chan}'s strand does not move back (its wheel in the IFS stands still)"), true).into());
+    }
+    if i > 0 {
+        prim::unload_start(h, chan, tube, tube_speed, None, false)?;
+        let ut = ifs(h).cfg.unload_timeout;
+        prim::wait_ready(h, ut, what)?;
+    }
+    Ok(())
 }
 
 // IFS._mcu_move: _mcu_feed with a hard stop: IFS_STOP or a timeout

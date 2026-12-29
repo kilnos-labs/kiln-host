@@ -592,6 +592,10 @@ impl crate::printer::Host {
             let rc = d.trigger_rcomp.borrow().clone();
             let tc = d.trigger_completion.borrow().clone();
             if let (Some(rc), Some(tc)) = (rc, tc) {
+                if self.is_shutdown() {
+                    // a shutdown before start() ended no completion
+                    tc.set(Some(false));
+                }
                 while tc.get().is_none() {
                     if let Err(e) = rc.wait(self, kiln_reactor::NEVER) {
                         crate::printer::not_ported_pause_pub(&e);

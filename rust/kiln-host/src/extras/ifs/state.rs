@@ -47,6 +47,12 @@ pub struct Cfg {
     pub push_speed: f64,
     pub flush_length: f64,
     pub flush_speed: f64,
+    pub purge_by_color: bool,
+    pub purge_multiplier: f64,
+    pub purge_head_length: f64,
+    /// purge_flow_<type>, mm3/s
+    pub purge_flows: Vec<(String, f64)>,
+    pub purge_nozzle: f64,
     pub prefeed: bool,
     pub prefeed_length: f64,
     pub prefeed_speed: f64,
@@ -117,6 +123,11 @@ impl Cfg {
             push_speed: s.float("push_speed"),
             flush_length: s.float("flush_length"),
             flush_speed: s.float("flush_speed"),
+            purge_by_color: s.bool("purge_by_color"),
+            purge_multiplier: s.float("purge_multiplier"),
+            purge_head_length: s.float("purge_head_length"),
+            purge_flows: s.purge_flows.clone(),
+            purge_nozzle: s.float("purge_nozzle"),
             prefeed: s.bool("prefeed_on_insert"),
             prefeed_length: s.float("prefeed_length"),
             prefeed_speed: s.float("prefeed_speed"),
@@ -275,6 +286,11 @@ pub struct Ifs {
     pub tuned: Tuned,
     pub tune_progress: Option<f64>,
     pub first_swap_pending: bool,
+    /// self.first_purge: the swap running is the print's first load
+    pub first_purge: bool,
+    /// self.nozzle: (slot, type, colour) whose filament a finished purge
+    /// left in the nozzle; None: not known
+    pub nozzle: Option<(i64, Option<String>, Option<String>)>,
     /// the toolhead sensor has seen no filament since this print started: no
     /// runout is on its way
     pub print_empty: bool,
@@ -312,6 +328,15 @@ pub struct Ifs {
     pub tune_message: String,
     pub last_feed: f64,
     pub mcu_stop_at: Option<f64>,
+    /// MCU: the wheel's readings in the last feeder move: (lowest, highest)
+    pub wheel_seen: Option<(f64, f64)>,
+    /// slots (a mask) whose pre-feed didn't end at the toolhead sensor: the
+    /// tip may sit where the tubes meet (strand.rs clear_way)
+    pub prefeed_short: i64,
+    /// "both use slot n": when to look (0. not), and what this print's
+    /// console has already
+    pub shared_due: f64,
+    pub shared_said: Vec<(usize, usize, i64)>,
     /// the "not ported yet" texts logged so far (skip_not_ported)
     pub not_ported_seen: Vec<String>,
 }
@@ -397,6 +422,8 @@ impl Ifs {
             tuned: Tuned::default(),
             tune_progress: None,
             first_swap_pending: false,
+            first_purge: false,
+            nozzle: None,
             print_empty: false,
             tune_unloaded: 0,
             head_found: 0,
@@ -419,6 +446,10 @@ impl Ifs {
             tune_message: String::new(),
             last_feed: 0.,
             mcu_stop_at: None,
+            wheel_seen: None,
+            prefeed_short: 0,
+            shared_due: 0.,
+            shared_said: Vec::new(),
             not_ported_seen: Vec::new(),
         }
     }
@@ -455,6 +486,15 @@ impl Ifs {
     #[optimize(size)]
     pub fn present(&self) -> Vec<i64> {
         self.mask(self.st("silk_state").map(|v| v as i64))
+    }
+    /// IFS._in_the_way: the slots other than chan (and the loaded one) that
+    /// a short pre-feed left where the tubes meet, maybe. One that reads
+    /// empty, or newly filled and not fed yet, has had that strand pulled out
+    #[optimize(size)]
+    pub fn in_the_way(&self, chan: i64) -> Vec<i64> {
+        let st = |key| self.st(key).unwrap_or(0) as i64;
+        let mask = self.prefeed_short & st("silk_state") & !st("ffs_channels_insert");
+        self.mask(Some(mask)).into_iter().filter(|&c| c != chan && c != self.channel).collect()
     }
     /// IFS._activity: decode_activity(st.get('FFS_state'), count,
     /// st.get('chan') or 0)
@@ -794,6 +834,7 @@ impl Host {
         let s = ifs(self);
         s.start_slot = 0;
         s.tube_left = 0;
+        s.nozzle.take_if(|n| n.0 != chan);
         if !moved {
             super::strand::drop_move(self)?;
         }

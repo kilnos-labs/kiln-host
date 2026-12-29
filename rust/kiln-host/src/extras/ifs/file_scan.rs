@@ -3,7 +3,7 @@
 //! _file_filaments: Orca's and PrusaSlicer's '; filament_type',
 //! '; filament_colour', '; filament used [mm]' in the first and last
 //! FILAMENT_SCAN_BYTES, and the slicer settings no_flush.rs reads), the
-//! loaded-slot map (_match_slot, _map_loaded),
+//! loaded-slot map (_map_loaded, its colour matching in matching.rs),
 //! the shared-slot warning, the print watch (_watch_print,
 //! _catch_print_start, _note_print_state) and zMod-compat's restore
 //! (_zmod_restore), the file's first tool change (_parse_first_tool,
@@ -16,7 +16,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 
-use super::matching::{bounded_assignment, color_oklab};
+use super::matching::{bounded_assignment, color_difference, color_oklab};
 use super::no_flush::Slicer;
 use super::model::{self, FILAMENT_SCAN_BYTES, FIRST_TOOL_SCAN_BYTES, PRINT_END_STATES, Material};
 use super::state::ifs;
@@ -247,6 +247,7 @@ pub fn cmd_file_first_tool(h: &mut Host, _gcmd: &mut kiln_motion::gcode::GCodeCo
     Ok(())
 }
 
+#[optimize(size)]
 fn slot_costs(mtype: Option<&str>, color: Option<&str>, present: &[i64], materials: &[Material]) -> Vec<f64> {
     let lab = color.and_then(model::parse_color).map(color_oklab);
     let same = present.iter().any(|&c| mtype.is_some() && materials[(c - 1) as usize].mtype.as_deref() == mtype);
@@ -256,7 +257,7 @@ fn slot_costs(mtype: Option<&str>, color: Option<&str>, present: &[i64], materia
             return f64::INFINITY;
         }
         match (lab, material.color.as_deref().and_then(model::parse_color).map(color_oklab)) {
-            (Some(a), Some(b)) => a.into_iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt(),
+            (Some(a), Some(b)) => color_difference(a, b),
             _ => 2., // unknown: worse than any known sRGB pair
         }
     }).collect()
@@ -266,6 +267,7 @@ fn slot_costs(mtype: Option<&str>, color: Option<&str>, present: &[i64], materia
 /// stays close to that tool's nearest perceptual match. Otherwise allow
 /// sharing; the existing print-start warning reports different filaments
 /// mapped to one slot. Unused/virtual tools do not reserve slots.
+#[optimize(size)]
 fn loaded_map(types: &[String], colours: &[String], used: &[String], loaded: &[i64], materials: &[Material], count: usize) -> (Vec<i64>, bool) {
     let mut new: Vec<i64> = (0..count).map(|t| loaded[t % loaded.len()]).collect();
     let mut requests = vec![None; count];
@@ -373,8 +375,16 @@ impl Host {
         }
     }
 
+    // IFS._look_shared: ifs_warn_shared_slots by a poll, a little after the
+    // print's start and each IFS_MAP_TOOL in it: the file's own map lines
+    #[optimize(size)]
+    pub fn ifs_look_shared(&mut self) {
+        let due = self.monotonic() + model::SHARED_WARN_TIME;
+        ifs(self).shared_due = due;
+    }
+
     // IFS._warn_shared_slots: two tools the file prints with on one slot
-    // but with different filament named: a message, once at print start
+    // but with different filament named: a message, once a print
     #[optimize(size)]
     pub fn ifs_warn_shared_slots(&mut self) {
         let (types, colours, used, _) = self.ifs_file_filaments();
@@ -402,7 +412,8 @@ impl Host {
             let tools: Vec<usize> = printing.iter().copied().filter(|&t| tool_map[t] == slot).collect();
             for (i, &a) in tools.iter().enumerate() {
                 for &b in &tools[i + 1..] {
-                    if filament(a) != filament(b) {
+                    if filament(a) != filament(b) && !ifs(self).shared_said.contains(&(a, b, slot)) {
+                        ifs(self).shared_said.push((a, b, slot));
                         self.respond_info(
                             &format!("IFS: warning: T{a} ({}) and T{b} ({}) both use slot {slot}; the print uses that slot's filament for both", label(a), label(b)),
                             true,
@@ -411,13 +422,6 @@ impl Host {
                 }
             }
         }
-    }
-
-    // IFS._match_slot: prefer its material, then nearest perceptual colour.
-    #[optimize(size)]
-    pub fn ifs_match_slot(&mut self, mtype: Option<&str>, color: Option<&str>, present: &[i64]) -> Option<i64> {
-        let costs = slot_costs(mtype, color, present, &ifs(self).materials);
-        (0..present.len()).min_by(|&a, &b| costs[a].total_cmp(&costs[b])).map(|i| present[i])
     }
 
     // IFS._map_loaded: prefer nearby distinct matches; allow closer sharing.
@@ -442,6 +446,11 @@ impl Host {
             if let Err(e) = self.ifs_note_print_state(state.as_deref()) {
                 super::exit_in_callback("_watch_print", &e.0);
             }
+        }
+        let due = ifs(self).shared_due;
+        if due != 0. && eventtime >= due {
+            ifs(self).shared_due = 0.;
+            self.ifs_warn_shared_slots();
         }
         if ifs(self).print_empty && matches!(super::prim::head_state(self), Ok(Some(true))) {
             ifs(self).print_empty = false;
@@ -516,7 +525,8 @@ impl Host {
             if s.map_mode == "loaded" {
                 self.ifs_map_loaded();
             }
-            self.ifs_warn_shared_slots();
+            ifs(self).shared_said.clear();
+            self.ifs_look_shared();
             self.ifs_warn_no_flush();
         }
         let s = ifs(self);
@@ -526,6 +536,7 @@ impl Host {
             s.file_filaments_warned = None;
             // Not at the start: START_PRINT may ask before the state is seen
             s.file_first_tool = -1;
+            s.shared_due = 0.;
             super::refill::refill_disarm(self, "the print ended");
             // Ended, cancelled or stopped by an error: nothing to resume
             super::run::resume_clear(self, "the print ended");
@@ -722,6 +733,7 @@ mod tests {
         assert_eq!(file("ft-d", b"G28\nT1".to_vec()).as_deref(), Some("1"));
     }
 
+    #[optimize(size)]
     fn fixture_map(case: &serde_json::Value) -> (Vec<i64>, bool) {
         let texts = |key: &str| -> Vec<String> {
             case.get(key).and_then(|v| v.as_array()).map(|a| {
@@ -738,6 +750,7 @@ mod tests {
     }
 
     #[test]
+    #[optimize(size)]
     fn perceptual_gray_does_not_use_blue_for_uniqueness() {
         let case = serde_json::json!({
             "slot_types": ["PLA", "PLA"], "slot_colours": ["#FFFFFF", "#0000FF"],
@@ -747,6 +760,7 @@ mod tests {
     }
 
     #[test]
+    #[optimize(size)]
     fn perceptual_dark_red_does_not_use_green_for_uniqueness() {
         let case = serde_json::json!({
             "slot_types": ["PLA", "PLA"], "slot_colours": ["#FF0000", "#00FF00"],
@@ -756,6 +770,7 @@ mod tests {
     }
 
     #[test]
+    #[optimize(size)]
     fn shared_python_rust_matching_fixtures() {
         // Fixture schema can also be used by the Python port.
         let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/ifs-matching.json"))).unwrap();
@@ -770,7 +785,34 @@ mod tests {
         }
     }
 
+    // tools/test_ifs_matching.py --cases N FILE: random slots and files with
+    // the map ifs.py chooses, and the bits of a colour's Oklab values
     #[test]
+    #[ignore = "needs KILN_IFS_MATCH_CASES, a file of tools/test_ifs_matching.py --cases"]
+    #[optimize(size)]
+    fn python_random_cases() {
+        let path = std::env::var("KILN_IFS_MATCH_CASES").expect("KILN_IFS_MATCH_CASES");
+        let (mut n, mut differ) = (0, 0);
+        for line in std::io::BufRead::lines(std::io::BufReader::new(std::fs::File::open(path).unwrap())) {
+            let case: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let (map, shared) = fixture_map(&case);
+            let rgb = &case["rgb"];
+            let lab = color_oklab((rgb[0].as_i64().unwrap(), rgb[1].as_i64().unwrap(), rgb[2].as_i64().unwrap()));
+            let bits: Vec<String> = lab.iter().map(|x| format!("{:016x}", x.to_bits())).collect();
+            if serde_json::json!([map, shared, bits]) != serde_json::json!([case["expected"], case["shared"], case["oklab"]]) {
+                differ += 1;
+                if differ <= 5 {
+                    println!("{map:?} {shared} {bits:?}: {case}");
+                }
+            }
+            n += 1;
+        }
+        println!("{n} cases, {differ} different");
+        assert!(n > 0 && differ == 0);
+    }
+
+    #[test]
+    #[optimize(size)]
     fn virtual_mixtures_do_not_consume_ifs_slots() {
         let mut types = v(&["PLA", "PLA", "PLA", "PLA"]);
         let mut colours = v(&["#FF80FF", "#FFFF00", "#89DCF8", "#FFFFFF"]);
@@ -783,6 +825,7 @@ mod tests {
     }
 
     #[test]
+    #[optimize(size)]
     fn sixteen_physical_slots_match_exact_colours() {
         let colours: Vec<String> = (0..16).map(|i| format!("#{:02X}{:02X}{:02X}", i * 16, 255 - i * 16, i * 13)).collect();
         let materials: Vec<Material> = colours.iter().map(|color| Material {

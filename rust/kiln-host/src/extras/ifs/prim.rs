@@ -306,7 +306,9 @@ pub fn load(h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpEr
         )
         .into());
     }
-    ifs(h).load_fed = false;
+    let s = ifs(h);
+    s.load_fed = false;
+    s.prefeed_short &= !(1 << (chan - 1));
     let r = backend(h).load(h, chan, length, speed);
     // Not stock: stock (and Kiln before) raised with the lane still fed,
     // its tip in the 4-in-1 merge, where the next slot's load jammed on it
@@ -318,6 +320,14 @@ pub fn load(h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpEr
             if !note.is_empty() {
                 if let Some(ie) = e.ifs_mut() {
                     ie.msg = format!("{}; {note}", ie.msg);
+                }
+            }
+            for slot in ifs(h).in_the_way(chan) {
+                if let Some(ie) = e.ifs_mut() {
+                    ie.msg = format!(
+                        "{}; slot {slot}'s filament may be in the way where the tubes meet: take it out of the IFS by hand, then load slot {chan} again",
+                        ie.msg
+                    );
                 }
             }
             Err(e)
@@ -427,13 +437,12 @@ fn pull_back_failed_load(h: &mut Host, chan: i64) -> String {
     note
 }
 
-// IFS._push: extruder and IFS feed together (length: push_length if
-// None)
+// IFS._push: extruder and IFS feed together (length in mm, speed in
+// mm/min)
 #[optimize(size)]
-pub fn push(h: &mut Host, chan: i64, length: Option<f64>) -> Result<(), OpError> {
-    let length = length.unwrap_or(ifs(h).cfg.push_length);
+pub fn push(h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
     track(h, None, Some("loading"), Some(chan));
-    backend(h).push(h, chan, length)
+    backend(h).push(h, chan, length, speed)
 }
 
 /// An OpError as _run's Fail (HeadNotClear is an IfsError there)
@@ -513,7 +522,7 @@ fn cmd_feed(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
 fn cmd_retract(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let chan = get_channel(h, gcmd)?;
     if chan == ifs(h).channel {
-        super::strand::refuse_printing(h, "IFS_RETRACT")?;
+        super::strand::refuse_printing(h, "IFS_RETRACT", "without filament")?;
     }
     let (dl, ds) = {
         let c = &ifs(h).cfg;
@@ -527,7 +536,9 @@ fn cmd_retract(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
         }
         unload_start(h, chan, length, speed, None, false)?;
         let t = ifs(h).cfg.unload_timeout;
-        wait_ready(h, t, &format!("retract channel {chan}"))
+        wait_ready(h, t, &format!("retract channel {chan}"))?;
+        ifs(h).prefeed_short &= !(1 << (chan - 1));
+        Ok(())
     })
 }
 
