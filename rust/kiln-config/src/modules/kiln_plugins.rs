@@ -599,7 +599,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// ad5x_plugins.py PLUGIN_API_VERSION of this tree's klipper/common/extras: the
 /// version when the paired klippy's ad5x_plugins.py can't be read
-pub const PLUGIN_API_VERSION: &str = "1.30";
+pub const PLUGIN_API_VERSION: &str = "1.31";
 pub const CONFIG_DIR: &str = "/home/klipper/printer_data/config";
 // ad5x_plugins.py SHIPPED_DIR, USER_DIR, FACTORY_CFG, IFS_KLIPPER_FLAG,
 // PLUGINS_ROOT_DIR (before_config_read's defaults)

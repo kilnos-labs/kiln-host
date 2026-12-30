@@ -274,6 +274,8 @@ fn cmd_z_offset_estimate(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     mv(h, Some(x), Some(y), None, 200.)?;
     run(h, "WEIGHT_TARE\nPROBE")?;
     let trigger = trigger(h);
+    // AD5XZEstimate._check: a bed soak calibration's Stop (ESTIMATE=1)
+    super::ad5x_soak::check_stop(h)?;
     // 2. Above contact, tare, then step down (all in toolhead Z)
     let (start, below, settle, tare_wait, cpg_cfg, min_force, fit_from) = {
         let z = ze(h);
@@ -297,6 +299,7 @@ fn cmd_z_offset_estimate(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let mut stop = "the lowest point".to_string();
     let r = (|| -> CResult {
         while z >= bottom - 1e-6 {
+            super::ad5x_soak::check_stop(h)?;
             mv(h, None, None, Some(z), 2.)?;
             let now = h.monotonic();
             h.pause(now + settle);

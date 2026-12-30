@@ -179,6 +179,8 @@ pub struct Setup {
     user_timeout: f64,
     guard_force: f64,
     guard_samples: i64,
+    /// patch_clean_gcode's lines: before every test patch after the first
+    patch_clean: Vec<String>,
     tuning_file: String,
     wizard_flag: String,
     // status
@@ -338,6 +340,7 @@ pub fn load_config(p: &mut Printer, config: &ConfigWrapper) -> kiln_config::Resu
                 kiln_config::PyVal::Int(v) => *v,
                 v => panic!("ad5x_setup: patch_guard_samples is {v:?}"),
             },
+            patch_clean: script_lines(&sv(value(pl, "patch_clean_gcode"))),
             tuning_file: sv(value(pl, "tuning_file")),
             wizard_flag: sv(value(pl, "wizard_flag")),
             step: String::new(),
@@ -2260,6 +2263,9 @@ fn step_zoffset(h: &mut Host, params: &[(String, String)]) -> SR<()> {
     let mut index = 0usize;
     loop {
         st(h).state = "waiting_user".into();
+        if index != 0 {
+            clean_for_patch(h)?;
+        }
         act(h, "printing_patch", index as i64 + 1);
         set(
             h,
@@ -2550,6 +2556,28 @@ fn patch_gcode(h: &mut Host, index: usize) -> SR<Vec<String>> {
     lines.push(format!("G1 Z{} F600", f2(hh + 10.)));
     lines.push(format!("G1 X{} Y{} F12000", f2(s.patch_center.0), f2(s.patch_park_y)));
     Ok(lines)
+}
+
+/// A multi-line option's lines: stripped, the empty ones dropped
+#[optimize(size)]
+fn script_lines(script: &str) -> Vec<String> {
+    script.split('\n').map(py::strip).filter(|l| !l.is_empty()).map(str::to_string).collect()
+}
+
+// AD5XSetup._clean_for_patch: patch_clean_gcode line by line (an abort
+// stops it after the current one); a live Z change waits for the patch
+#[optimize(size)]
+fn clean_for_patch(h: &mut Host) -> SR<()> {
+    let lines = st(h).patch_clean.clone();
+    if lines.is_empty() {
+        return Ok(());
+    }
+    act(h, "cleaning", 0);
+    set(h, Some("Cleaning the nozzle for the next test patch"), Some(0.5));
+    for line in lines {
+        gcode(h, &line)?;
+    }
+    Ok(())
 }
 
 // AD5XSetup._estimate_start
@@ -2983,6 +3011,15 @@ mod tests {
         for (s, ok) in [("PLA", true), ("PETG-CF", true), ("a+b_c.d-e", true), ("", false), ("12345678901234567", false), ("1234567890123456", true), ("PLA\n", true), ("PLA\n\n", false), ("PL A", false), ("PLÄ", false)] {
             assert_eq!(material_re(s), ok, "{s:?}");
         }
+    }
+
+    #[test]
+    #[optimize(size)]
+    fn patch_clean_lines_as_python() {
+        // setup.cfg's option: an empty first line, one G-code a line
+        assert_eq!(script_lines("\n_KILN_PATCH_BOX\n  _KILN_PATCH_PURGE MM=12 \n\n_KILN_PATCH_WIPE"), ["_KILN_PATCH_BOX", "_KILN_PATCH_PURGE MM=12", "_KILN_PATCH_WIPE"]);
+        // off
+        assert!(script_lines("").is_empty() && script_lines("\n \n").is_empty());
     }
 
     #[test]

@@ -380,6 +380,13 @@ fn check_cancel(h: &mut Host) -> CResult {
     Ok(())
 }
 
+/// BedSoak.check_stop, for what a running calibration calls
+/// (Z_OFFSET_ESTIMATE): its error once it is to stop
+#[optimize(size)]
+pub fn check_stop(h: &mut Host) -> CResult {
+    if h.pkg_r.soak.as_ref().is_some_and(|s| s.running) { check_cancel(h) } else { Ok(()) }
+}
+
 // BedSoak._sleep
 #[optimize(size)]
 fn sleep(h: &mut Host, seconds: f64, start: bool) -> CResult {
@@ -560,6 +567,10 @@ fn cmd_calibrate(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let stable = gcmd.get_float("STABLE", Some(Some(0.02)), Check::above(0.))?.unwrap();
     let window = gcmd.get_float("WINDOW", Some(Some(240.)), fnum(interval))?.unwrap();
     let max_s = gcmd.get_float("MAX", Some(Some(1500.)), fnum(window))?.unwrap();
+    let estimate = gcmd.get_int("ESTIMATE", Some(Some(0)), Check { minval: Some(Num::I(0)), maxval: Some(Num::I(1)), ..Check::NONE })?.unwrap() != 0;
+    if estimate && !h.printer.has_object("ad5x_zestimate") {
+        return Err(cerr("BED_SOAK_CALIBRATE: ESTIMATE=1 needs [ad5x_zestimate]; update ad5x.cfg"));
+    }
     let mut start = temp(h, "heater_bed")?;
     if start > 40. && gcmd.get_int("FORCE", Some(Some(0)), Check::NONE)?.unwrap() == 0 {
         return Err(cerr(format!(
@@ -574,7 +585,11 @@ fn cmd_calibrate(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
         s.last = Vec::new();
     }
     let mut readings: Vec<Vec<(f64, f64)>> = (0..npts).map(|_| Vec::new()).collect();
-    let r = calibrate_body(h, gcmd, bed, &mut start, npts, nozzle, clean, nozzle_soak, interval, stable, window, max_s, &mut readings);
+    let mut r = calibrate_body(h, gcmd, bed, &mut start, npts, nozzle, clean, nozzle_soak, interval, stable, window, max_s, &mut readings);
+    if estimate && r.is_ok() {
+        // Saved first: whatever the estimate does, the soak counts
+        r = finish(h, bed, start, stable, window, &readings).and_then(|done| run_estimate(h, bed, clean, done));
+    }
     // finally
     {
         let s = sk(h);
@@ -584,9 +599,23 @@ fn cmd_calibrate(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     h.run_script_from_command("M140 S0\nM104 S0\nM106 S0")?;
     status_line(h, "")?;
     r?;
-    if readings[0].is_empty() {
-        return Ok(());
+    if !readings[0].is_empty() && !estimate {
+        finish(h, bed, start, stable, window, &readings)?;
     }
+    Ok(())
+}
+
+/// str(round(bed)), a calibration's key
+#[optimize(size)]
+fn cal_key(bed: f64) -> String {
+    format!("{}", bed.round_ties_even() as i128)
+}
+
+// BedSoak._finish: the calibration's result, saved and told; whether every
+// point settled
+#[optimize(size)]
+fn finish(h: &mut Host, bed: f64, start: f64, stable: f64, window: f64, readings: &[Vec<(f64, f64)>]) -> Result<bool, kiln_motion::CommandError> {
+    let npts = readings.len() as i128;
     let settle = settle_time(&readings[0], stable);
     let corner_times: Vec<f64> = readings[1..].iter().map(|r| settle_time(r, stable)).collect();
     let corners = if corner_times.is_empty() { 0. } else { py::max_of(&corner_times) };
@@ -597,14 +626,11 @@ fn cmd_calibrate(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
             py::sum(&t) / t.len() as f64
         })
         .collect();
-    let change: Vec<f64> = last4.iter().zip(&readings).map(|(f, r)| f - r[0].1).collect();
+    let change: Vec<f64> = last4.iter().zip(readings).map(|(f, r)| f - r[0].1).collect();
     let warps: Vec<f64> = change[1..].iter().map(|c| (c - change[0]).abs()).collect();
     let warp = if warps.is_empty() { 0. } else { py::max_of(&warps) };
     let done = readings.iter().all(|r| is_stable(r, stable, window));
-    let key = match round_int(bed) {
-        PyVal::Int(i) => i.to_string(),
-        _ => unreachable!(),
-    };
+    let key = cal_key(bed);
     let entry = PyVal::dict(vec![
         ("settle", round_int(settle)),
         ("settle_corners", round_int(corners)),
@@ -641,7 +667,80 @@ fn cmd_calibrate(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
         if done { "" } else { " (not all settled within MAX)" }
     );
     h.respond_info(&msg, true);
+    Ok(done)
+}
+
+// BedSoak._estimate: ESTIMATE=1, the print Z offset from the load cells on
+// the settled bed. Told, never set
+#[optimize(size)]
+fn run_estimate(h: &mut Host, bed: f64, clean: bool, done: bool) -> CResult {
+    if !done {
+        h.respond_info("Z offset estimate left out: the bed had not settled within MAX", true);
+        return Ok(());
+    }
+    status_line(h, "Bed soak test: estimating Z offset")?;
+    let r = (|| -> CResult {
+        check_cancel(h)?;
+        if clean {
+            // Half an hour at NOZZLE since the last brushing. No scrub on
+            // the plate's edge (CLEAN=0), as in the calibration
+            h.run_script_from_command("_NOZZLE_BRUSH")?;
+            check_cancel(h)?;
+        }
+        h.run_script_from_command("Z_OFFSET_ESTIMATE CLEAN=0")
+    })();
+    let mut why = None;
+    if let Err(e) = r {
+        // Python catches the G-code errors only
+        if crate::gcode::is_internal(&e) || h.is_shutdown() {
+            return Err(e);
+        }
+        let s = sk(h);
+        why = Some(if s.abort || s.cancel { "stopped".to_string() } else { format!("no result ({})", e.0) });
+    }
+    // An estimate cut short leaves the nozzle 1 mm over the plate
+    h.run_script_from_command("G90\nG1 Z10 F600")?;
+    if let Some(why) = why {
+        h.respond_info(&format!("Z offset estimate: {why}. The bed soak is saved."), true);
+        return Ok(());
+    }
+    let now = h.monotonic();
+    let Some(PyVal::Dict(res)) = super::ad5x_zestimate::get_status(h, now) else {
+        return Err(internal("KeyError: 'estimate'"));
+    };
+    let num = |k: &str| dict_get_str(&res, k).ok_or_else(|| internal(format!("KeyError: '{k}'"))).and_then(|v| py_float(v).map_err(|e| internal(e.text())));
+    let (z, r2) = (num("estimate")?, num("r2")?);
+    let saved = match dict_get_str(&res, "saved") {
+        None | Some(PyVal::None) => None,
+        Some(_) => Some(num("saved")?),
+    };
+    let (tb, tn) = (temp(h, "heater_bed")?, temp(h, "extruder")?);
+    let (msg, keep) = estimate_text(tb, tn, z, saved, r2);
+    if keep {
+        let key = cal_key(bed);
+        if let Some((_, PyVal::Dict(items))) = sk(h).calibration.iter_mut().find(|(k, _)| *k == key) {
+            items.push((PyVal::str("estimate"), PyVal::Float(z)));
+        }
+        save(h)?;
+    }
+    h.respond_info(&msg, true);
     Ok(())
+}
+
+/// The estimate's console line; whether it is good enough to use
+#[optimize(size)]
+fn estimate_text(bed: f64, nozzle: f64, z: f64, saved: Option<f64>, r2: f64) -> (String, bool) {
+    let z = py::fmt_f(z, 3);
+    let msg = format!(
+        "Z offset estimate with the bed settled at {} C (nozzle {} C): {z} mm; saved now: {}. Nothing was changed.",
+        py::fmt_f(bed, 0),
+        py::fmt_f(nozzle, 0),
+        saved.map_or("none".to_string(), |s| format!("{} mm", py::fmt_f(s, 3)))
+    );
+    if r2 < 0.95 {
+        return (msg + " The fit is poor: don't use it.", false);
+    }
+    (format!("{msg} To use it: SET_GCODE_OFFSET Z={z} (kept for every print), then check a first layer."), true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -926,6 +1025,22 @@ mod tests {
         assert!(calibration_preflight(false, true, 0., true).is_err());
         assert!(calibration_preflight(false, true, 140., false).is_err());
         assert!(calibration_preflight(false, false, 0., false).is_ok());
+    }
+
+    #[test]
+    #[optimize(size)]
+    fn estimate_said_as_python() {
+        // test_ad5x_soak.py's lines
+        let (m, keep) = estimate_text(80., 140., 0.045, Some(0.1), 0.99);
+        assert_eq!(
+            m,
+            "Z offset estimate with the bed settled at 80 C (nozzle 140 C): 0.045 mm; saved now: 0.100 mm. Nothing was changed. To use it: SET_GCODE_OFFSET Z=0.045 (kept for every print), then check a first layer."
+        );
+        assert!(keep);
+        let (m, keep) = estimate_text(59.6, 139.8, -0.01, None, 0.949);
+        assert_eq!(m, "Z offset estimate with the bed settled at 60 C (nozzle 140 C): -0.010 mm; saved now: none. Nothing was changed. The fit is poor: don't use it.");
+        assert!(!keep);
+        assert_eq!(cal_key(60.), "60");
     }
 
     #[optimize(size)]

@@ -13,10 +13,10 @@ Either way, Kiln OS starts Python klippy instead whenever kiln-host can't
 run your config and plugins, or fails.
 
 This tree is exported from the bleeding-edge branch of Kiln OS at commit
-af70bc84. Kiln OS's v1.3 line builds its `/usr/bin/kiln-host` from
+5edb0ec7. Kiln OS's v1.3 line builds its `/usr/bin/kiln-host` from
 this source from v1.3.0-rc3 on: `rust/build.sh rust/kiln-host HOST_DIR`,
-without features, 6294956 bytes, sha256
-`0731081700bfb92d8e9ed6bc66d798ba780d4aebefbb9b062463fc04db89f11e`.
+without features, 6360492 bytes, sha256
+`991b91cf48e282f70b27f69bcba5baec46fb9a85c7833f72e486a2a9b5dc1e32`.
 
 ## What it is
 
@@ -58,7 +58,22 @@ mode, on x86-64 and under qemu, with oracle cases on a Creator 5 config;
 it wasn't tested on its own on a printer.
 
 This update follows the changes for the Kiln OS test release after
-v1.3.1-rc7:
+v1.3.1-rc8:
+
+- The setup wizard's Z offset step runs `patch_clean_gcode` (in
+  `[ad5x_setup]`) before every test patch after the first: on the AD5X a
+  short purge and a wipe at the purge box, so a nozzle that oozed doesn't
+  spoil the next patch. The height set with Closer and Away is kept.
+- `BED_SOAK_CALIBRATE ESTIMATE=1` measures the Z offset with the load
+  cells once the bed has settled. It shows the value and never sets it.
+- Plugin API 1.31. Its additions are for printers with several toolheads,
+  so only the number is new here.
+
+They are checked against klippy as below, but haven't run on a printer
+yet.
+
+The update before (bleeding-edge af70bc84) followed the changes for Kiln
+OS v1.3.1-rc8:
 
 - `RESUME_INTERRUPTED`: a Z offset step made in a pause is kept through a
   power cut. If the steps of that pause add up to more than 0.1 mm down,
@@ -78,8 +93,8 @@ v1.3.1-rc7:
 They are checked against klippy as below, but haven't run on a printer
 yet.
 
-The update before (bleeding-edge fd02b42e) followed the changes for Kiln
-OS v1.3.1-rc7:
+Before it (bleeding-edge fd02b42e) came the changes for Kiln OS
+v1.3.1-rc7:
 
 - The IFS picks the loaded slots by how different two colors look
   (distance in the Oklab color space, a wrong hue counting 1.5 times a
@@ -240,8 +255,8 @@ Measured by the tests (details in [docs/TESTING.md](docs/TESTING.md)):
 - 461 config cases give the same results as klippy.
 - 457 Rust tests pass (`cargo test --workspace` with the test-harness
   features).
-- 304 live replay scenarios match klippy's traces.
-- 2512 of 2512 items of Kiln OS's own Python are covered (tested or
+- 311 live replay scenarios match klippy's traces.
+- 2547 of 2547 items of Kiln OS's own Python are covered (tested or
   justified).
 - The oracle checks also run on the MIPS build under qemu.
 

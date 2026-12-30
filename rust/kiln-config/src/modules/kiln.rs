@@ -238,6 +238,8 @@ fn ad5x_setup_load_config(p: &mut Printer, config: &ConfigWrapper) -> Result<Obj
     // patch pressed into the bed)
     v.push(("patch_guard_force", config.getfloat("patch_guard_force").d(600.).minval(0.).val()?));
     v.push(("patch_guard_samples", config.getint("patch_guard_samples").d(3).minval(1).maxval(20).val()?));
+    // the nozzle cleaned before every test patch after the first
+    v.push(("patch_clean_gcode", config.get("patch_clean_gcode").d("").val()?));
     v.push(("tuning_file", config.get("tuning_file").d("/home/klipper/printer_data/config/ad5x-tuning.cfg").val()?));
     v.push(("wizard_flag", config.get("wizard_flag").d("/home/klipper/printer_data/comms/run-setup-wizard").val()?));
     p.register_command("SETUP_WIZARD_STEP")?;
