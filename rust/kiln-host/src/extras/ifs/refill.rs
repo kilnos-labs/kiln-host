@@ -9,7 +9,7 @@
 use kiln_serial::log;
 
 use super::mcu::{self, Stop};
-use super::model::{LOADED_GONE_TIME, RUNOUT_SETTLE_TIME, STATE_FAULT, STATE_READY};
+use super::model::{SpeedOption, LOADED_GONE_TIME, MCU_WATCH_STEP, RUNOUT_SETTLE_TIME, STATE_FAULT, STATE_READY};
 use super::prim::{self, OpError};
 use super::run;
 use super::serial::{self, fcode};
@@ -404,7 +404,10 @@ fn prefeed_channels(h: &mut Host, chans: &[i64]) {
 }
 
 // IFS._prefeed_channel: F24, F10 prefeed_length, F112 when the IFS is
-// done or the toolhead sensor sees filament (then F11 back off), F23, F39
+// done or the toolhead sensor sees filament (then F11 back off), F23, F39.
+// Not stock: at the set or tuned speed while the toolhead sensor can end it,
+// and the rest of a feed that stalls (or takes too long) at a fast one at
+// prefeed_speed
 #[optimize(size)]
 pub fn prefeed_channel(h: &mut Host, chan: i64) -> Result<(), OpError> {
     let what = format!("pre-feed channel {chan}");
@@ -417,45 +420,56 @@ pub fn prefeed_channel(h: &mut Host, chan: i64) -> Result<(), OpError> {
     prim::select(h, chan)?;
     prim::track(h, Some("feeding"), Some("loading"), Some(chan));
     ifs(h).prefeed_short |= 1 << (chan - 1);
-    let (pl, ps, lt, pi, st, pb, ut) = {
+    let (pl, standard, st, pb, ut) = {
         let c = &ifs(h).cfg;
-        (c.prefeed_length, c.prefeed_speed, c.load_timeout, c.poll_interval, c.select_timeout, c.prefeed_backoff, c.unload_timeout)
+        (c.prefeed_length, c.prefeed_speed, c.select_timeout, c.prefeed_backoff, c.unload_timeout)
     };
-    let cmd = ifs(h).feed_cmd(chan, pl, ps);
-    serial::command(h, &cmd)?;
-    let (mut reached, mut fed) = (false, 0.);
-    let start = h.monotonic();
-    let end = start + lt;
-    loop {
-        prim::check_stop(h, &what)?;
-        backend(h).query_status(h)?;
-        let (state, stall) = {
-            let s = ifs(h);
-            (s.st("FFS_state").unwrap_or(0), s.st("stall_state").unwrap_or(0))
-        };
-        if use_head && prim::head_has_filament(h)? == Some(true) {
-            reached = true;
-            fed = (h.monotonic() - start) * ps / 60.;
-            break;
+    // (that feed may end against the other strand where the tubes meet)
+    let (mut speed, source) = if use_head { ifs(h).spool_speed(SpeedOption::Prefeed) } else { ifs(h).speed(None, SpeedOption::Prefeed, None) };
+    let fast = speed > standard;
+    say_prefeed(h, chan, speed, source);
+    let (reached, fed) = match prefeed_feed(h, chan, pl, speed, use_head, &what) {
+        Ok(r) => (r, ifs(h).last_feed),
+        Err(e) => {
+            let fed = ifs(h).last_feed;
+            let again = e.ifs().filter(|x| x.fault && !e.not_ported() && !x.msg.starts_with(crate::gcode::INTERNAL));
+            let Some((why, timeout)) =
+                again.filter(|_| fast && !ifs(h).stop_requested && fed < pl).map(|x| (x.msg.clone(), x.timeout))
+            else {
+                return Err(e);
+            };
+            log::info(&format!("ifs: {what}: {why}"));
+            serial::request(h, fcode::RESET)?;
+            stock::wait_ready_ex(h, st, &what, true)?;
+            // Stalled at the extruder's gears: there, only its report was late
+            if super::ops::head_settled(h)? == Some(true) {
+                speed = standard;
+                (true, fed)
+            } else {
+                let f = |v: f64| kiln_py::fmt_f(v, 0);
+                h.respond_info(&format!("IFS: slot {chan} {} at {} mm/min, feeding on at {}", if timeout { "took too long" } else { "stalled" }, f(speed), f(standard)), true);
+                speed = standard;
+                prim::track(h, Some("feeding"), Some("loading"), Some(chan));
+                let r = prefeed_feed(h, chan, pl - fed, speed, use_head, &what)?;
+                (r, fed + ifs(h).last_feed)
+            }
         }
-        if state == STATE_FAULT as i128 {
-            return Err(super::model::IfsError::new(format!("{what} faulted (stall {stall})"), true).into());
-        }
-        if state == STATE_READY as i128 {
-            break;
-        }
-        let now = h.monotonic();
-        if now >= end {
-            return Err(stock::timeout_error(h, &what).into());
-        }
-        h.pause(now + pi);
-    }
+    };
     serial::request(h, fcode::STOP)?;
-    prim::wait_ready(h, st, &what)?;
+    match prim::wait_ready(h, st, &what) {
+        // It ran on into the gears before the F112: there all the same
+        Err(prim::OpError::Fault(e)) if fast && reached => {
+            log::info(&format!("ifs: {what}: {}", e.msg));
+            speed = standard;
+            serial::request(h, fcode::RESET)?;
+            stock::wait_ready_ex(h, st, &what, true)?;
+        }
+        r => r?,
+    }
     if reached && pb != 0. {
         prim::track(h, Some("unloading"), Some("unloading"), Some(chan));
         super::strand::prefeed_back(h, chan, fed, |h, length| {
-            let cmd = ifs(h).retract_cmd(chan, length, ps);
+            let cmd = ifs(h).retract_cmd(chan, length, speed);
             serial::command(h, &cmd)?;
             prim::wait_ready(h, ut, &what)?;
             Ok(())
@@ -466,32 +480,104 @@ pub fn prefeed_channel(h: &mut Host, chan: i64) -> Result<(), OpError> {
     prim::release(h, chan)
 }
 
+// IFS._say_prefeed
+#[optimize(size)]
+fn say_prefeed(h: &mut Host, chan: i64, speed: f64, source: &str) {
+    h.respond_info(
+        &format!("IFS: feeding slot {chan}'s new filament in: {} mm/min through the tube ({source})", kiln_py::fmt_f(speed, 0)),
+        true,
+    );
+}
+
+// IFS._prefeed_feed: the pre-feed's F10, until the IFS is done or
+// (use_head) the toolhead sensor sees filament: whether it did.
+// self.last_feed: the mm fed by then (time x speed), also on an error (a
+// stall: by the status before it)
+#[optimize(size)]
+fn prefeed_feed(h: &mut Host, chan: i64, length: f64, speed: f64, use_head: bool, what: &str) -> Result<bool, OpError> {
+    ifs(h).last_feed = 0.;
+    let cmd = ifs(h).feed_cmd(chan, length, speed);
+    serial::command(h, &cmd)?;
+    let start = h.monotonic();
+    let (lt, pi, sp, standard) = {
+        let s = ifs(h);
+        let c = &s.cfg;
+        (if use_head { s.load_limit() } else { c.load_timeout }, c.poll_interval, c.sensor_poll, c.prefeed_speed)
+    };
+    let end = start + lt;
+    loop {
+        prim::check_stop(h, what)?;
+        backend(h).query_status(h)?;
+        let (state, stall) = {
+            let s = ifs(h);
+            (s.st("FFS_state").unwrap_or(0), s.st("stall_state").unwrap_or(0))
+        };
+        let mut now = h.monotonic();
+        let fed = kiln_motion::py::min2(length, (now - start) * speed / 60.);
+        if use_head && prim::head_has_filament(h)? == Some(true) {
+            ifs(h).last_feed = fed;
+            return Ok(true);
+        }
+        if state == STATE_FAULT as i128 {
+            return Err(super::model::IfsError::new(format!("{what} faulted (stall {stall})"), true).into());
+        }
+        ifs(h).last_feed = fed;
+        if state == STATE_READY as i128 {
+            return Ok(false);
+        }
+        if now >= end {
+            return Err(stock::timeout_error(h, what).into());
+        }
+        let until = now + pi;
+        if use_head && speed > standard {
+            // Faster than stock: the sensor read more often, as in a tuning
+            // feed, so the strand isn't pushed on for longer
+            while now + sp < until {
+                h.pause(now + sp);
+                now = h.monotonic();
+                if prim::head_has_filament(h)? == Some(true) {
+                    ifs(h).last_feed = kiln_motion::py::min2(length, (now - start) * speed / 60.);
+                    return Ok(true);
+                }
+            }
+        }
+        h.pause(until);
+    }
+}
+
 // IFS._prefeed_channel_mcu: up to prefeed_length in short moves until the
 // toolhead sensor sees it, back off, release
 #[optimize(size)]
 fn prefeed_channel_mcu(h: &mut Host, chan: i64, use_head: bool, what: &str) -> Result<(), OpError> {
     if !use_head {
         // On Klipper firmware only the toolhead sensor can end this feed
-        ifs(h).prefeed_short &= !(1 << (chan - 1));
+        let s = ifs(h);
+        s.prefeed_short &= !(1 << (chan - 1));
+        s.not_fed |= 1 << (chan - 1);
         prim::clear_inserted(h, chan)?;
         h.respond_info(&format!("IFS: channel {chan} not pre-fed: the toolhead sensor can't see it (filament in the toolhead, or no head_sensor)"), true);
         return Ok(());
     }
     prim::select(h, chan)?;
+    ifs(h).not_fed &= !(1 << (chan - 1));
     prim::track(h, Some("feeding"), Some("loading"), Some(chan));
-    let (pl, ps, lt, pb) = {
+    let (pl, standard, pb) = {
         let c = &ifs(h).cfg;
-        (c.prefeed_length, c.prefeed_speed, c.load_timeout, c.prefeed_backoff)
+        (c.prefeed_length, c.prefeed_speed, c.prefeed_backoff)
     };
     ifs(h).prefeed_short |= 1 << (chan - 1);
-    let (fed, reached) = mcu::mcu_feed(h, pl, ps, Stop::HeadPresent, what, lt, false)?;
+    let (speed, source) = ifs(h).spool_speed(SpeedOption::Prefeed);
+    say_prefeed(h, chan, speed, source);
+    let lt = ifs(h).load_limit();
+    let step = (speed > standard).then_some(MCU_WATCH_STEP);
+    let (fed, reached) = mcu::mcu_feed(h, pl, speed, Stop::HeadPresent, what, lt, false, step)?;
     log::info(&format!(
         "ifs: {what}: fed {} mm, {}",
         kiln_py::fmt_f(fed, 0),
         if reached { "at the toolhead sensor" } else { "the toolhead sensor didn't see it" }
     ));
     if reached && pb != 0. {
-        super::strand::prefeed_back(h, chan, fed, |h, length| prim::unload_start(h, chan, length, ps, None, false))?;
+        super::strand::prefeed_back(h, chan, fed, |h, length| prim::unload_start(h, chan, length, speed, None, false))?;
         ifs(h).prefeed_short &= !(1 << (chan - 1));
     }
     prim::clear_inserted(h, chan)?;
@@ -561,6 +647,9 @@ pub fn refill_map_tools(h: &mut Host, old: i64, new: i64) -> Vec<usize> {
     let moved: Vec<usize> = s.tools().filter(|&t| s.tool_map[t] == old).collect();
     for &t in &moved {
         s.tool_map[t] = new;
+        if let Some(c) = s.print_picks.get_mut(&t) {
+            *c = new;
+        }
     }
     moved
 }

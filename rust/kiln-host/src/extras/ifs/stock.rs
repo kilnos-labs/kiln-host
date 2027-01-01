@@ -9,7 +9,7 @@
 use kiln_motion::py::min2;
 use kiln_serial::log;
 
-use super::model::{IfsError, STATE_FAULT, STATE_HOMING, STATE_READY};
+use super::model::{Fast, IfsError, STATE_FAULT, STATE_HOMING, STATE_READY};
 use super::prim::{self, fmt, OpError};
 use super::serial::{self, fcode, SerialBackend};
 use super::state::ifs;
@@ -37,7 +37,7 @@ pub fn timeout_error(h: &mut Host, what: &str) -> IfsError {
     if state == STATE_HOMING as i128 {
         return IfsError::new(format!("{what}: IFS homing error (E0114)"), true);
     }
-    IfsError::new(format!("{what} timed out (state {state}, stall {stall})"), true)
+    IfsError { timeout: true, ..IfsError::new(format!("{what} timed out (state {state}, stall {stall})"), true) }
 }
 
 /// "%s faulted (stall %d)"
@@ -72,18 +72,20 @@ pub(super) fn fault_text(what: &str, step_channel: i64, chan: i128, stall: i128)
 }
 
 /// IFS._note_load_retry's console text (Kiln 58d469d7): "IFS: loading
-/// slot %d failed (%s); backing off and trying again (%d of %d)"
+/// slot %d failed (%s); backing off and trying again %s(%d of %d)". slower:
+/// the next try's speed after a fast one, None when it stays the same
 #[optimize(size)]
-pub(super) fn load_retry_text(chan: i64, why: &str, attempt: i64, retries: i64) -> String {
-    format!("IFS: loading slot {chan} failed ({why}); backing off and trying again ({} of {retries})", attempt + 1)
+pub(super) fn load_retry_text(chan: i64, why: &str, attempt: i64, retries: i64, slower: Option<f64>) -> String {
+    let at = slower.map_or(String::new(), |s| format!("at {} mm/min ", kiln_py::fmt_f(s, 0)));
+    format!("IFS: loading slot {chan} failed ({why}); backing off and trying again {at}({} of {retries})", attempt + 1)
 }
 
 /// IFS._note_load_retry: a load attempt failed and another follows: the
 /// log line, then the same on the console (Kiln 58d469d7)
 #[optimize(size)]
-pub(super) fn note_load_retry(h: &mut Host, chan: i64, why: &str, attempt: i64) {
+pub(super) fn note_load_retry(h: &mut Host, chan: i64, why: &str, attempt: i64, retries: i64, slower: Option<f64>) {
     log::info(&format!("ifs: load retry after: {why}"));
-    let msg = load_retry_text(chan, why, attempt, ifs(h).cfg.load_retries);
+    let msg = load_retry_text(chan, why, attempt, retries, slower);
     h.respond_info(&msg, true);
 }
 
@@ -254,8 +256,9 @@ pub fn feed_until_head(h: &mut Host, chan: i64, length: f64, speed: f64, what: &
     command(h, &cmd)?;
     ifs(h).load_fed = true;
     let (lt, pi, sp, st) = {
-        let c = &ifs(h).cfg;
-        (c.load_timeout, c.poll_interval, c.sensor_poll, c.select_timeout)
+        let s = ifs(h);
+        let c = &s.cfg;
+        (s.load_limit(), c.poll_interval, c.sensor_poll, c.select_timeout)
     };
     let end = start + lt;
     let mut next_query = start;
@@ -334,8 +337,9 @@ pub fn retract_until_clear(h: &mut Host, chan: i64, length: f64, speed: f64, wha
 fn wait_loaded(h: &mut Host, chan: i64) -> Result<(), OpError> {
     let what = format!("load channel {chan}");
     let (lt, pi, st) = {
-        let c = &ifs(h).cfg;
-        (c.load_timeout, c.poll_interval, c.select_timeout)
+        let s = ifs(h);
+        let c = &s.cfg;
+        (s.load_limit(), c.poll_interval, c.select_timeout)
     };
     let end = h.monotonic() + lt;
     loop {
@@ -366,18 +370,21 @@ fn wait_loaded(h: &mut Host, chan: i64) -> Result<(), OpError> {
 }
 
 // IFS._load (serial) after the toolhead check: F10, _wait_loaded; a
-// failed attempt resets (F15) and backs the strand off (F11)
+// failed attempt resets (F15) and backs the strand off (F11). fast: the
+// first try's fast part (load_plan), left: the mm after that part
 #[optimize(size)]
-pub fn load(h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
-    let retries = ifs(h).cfg.load_retries;
+pub fn load(h: &mut Host, chan: i64, length: f64, speed: f64, mut fast: Option<Fast>, mut left: f64) -> Result<(), OpError> {
+    let retries = prim::load_retries(h, fast);
     let mut attempt = 0;
     while attempt <= retries {
         prim::track(h, Some("feeding"), Some("loading"), Some(chan));
         let r = (|| -> Result<(), OpError> {
-            if prim::fast_load(h, chan)? {
+            if let Some(f) = fast
+                && prim::fast_load(h, chan, length, f)?
+            {
                 return Ok(());
             }
-            let cmd = ifs(h).feed_cmd(chan, length, speed);
+            let cmd = ifs(h).feed_cmd(chan, left, speed);
             command(h, &cmd)?;
             ifs(h).load_fed = true;
             wait_loaded(h, chan)
@@ -389,7 +396,8 @@ pub fn load(h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpEr
                     return Err(e);
                 }
                 // Stock recovery: reset, back the strand off, try again
-                note_load_retry(h, chan, &e.ifs().unwrap().msg, attempt);
+                note_load_retry(h, chan, &e.ifs().unwrap().msg, attempt, retries, fast.take().map(|_| speed));
+                left = length;
                 prim::track(h, Some("unloading"), Some("unloading"), Some(chan));
                 request(h, fcode::RESET)?;
                 let (b, u, ut) = {
@@ -443,9 +451,10 @@ mod tests {
     #[test]
     #[optimize(size)]
     fn load_retry_text_as_python() {
-        assert_eq!(load_retry_text(2, "load channel 2: timed out", 0, 3),
+        assert_eq!(load_retry_text(2, "load channel 2: timed out", 0, 3, None),
                    "IFS: loading slot 2 failed (load channel 2: timed out); backing off and trying again (1 of 3)");
-        assert_eq!(load_retry_text(4, "x", 2, 3), "IFS: loading slot 4 failed (x); backing off and trying again (3 of 3)");
+        assert_eq!(load_retry_text(4, "x", 2, 3, None), "IFS: loading slot 4 failed (x); backing off and trying again (3 of 3)");
+        assert_eq!(load_retry_text(2, "x", 0, 3, Some(1200.)), "IFS: loading slot 2 failed (x); backing off and trying again at 1200 mm/min (1 of 3)");
     }
 
     // _wait_ready: ready ends it, a fault fails at once, except right after

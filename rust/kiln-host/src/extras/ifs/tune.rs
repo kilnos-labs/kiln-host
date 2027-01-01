@@ -12,7 +12,7 @@ use kiln_motion::CommandError;
 use kiln_serial::log;
 
 use super::find::raised;
-use super::model::{self, IfsError, TUNE_SPEEDS, TUNE_TUBE_STEPS};
+use super::model::{self, IfsError, Part, TUNE_SPEEDS, TUNE_TUBE_STEPS};
 use super::ops::{self, T_AFTER, T_BEFORE, T_CUT};
 use super::prim::{self, OpError};
 use super::run::{self, Fail, Opts};
@@ -73,8 +73,8 @@ fn tune_park(h: &mut Host, chan: i64, speed: f64) -> Result<(), OpError> {
     if s.is_mcu_mode {
         // The stop at the sensor runs on up to two feeder moves, longer
         // the faster: park at a swap's own speeds
-        speed = s.cfg.unload_speed;
-        tube_speed = s.tuned.speed.filter(|v| *v != 0.).unwrap_or(s.cfg.retract_speed);
+        speed = s.unload_speed().0;
+        tube_speed = s.tube_speed().0;
     }
     let ll = ifs(h).cfg.load_length;
     prim::retract_until_clear(h, chan, ll, speed, &what, false, true)?;
@@ -93,7 +93,8 @@ fn tune_park(h: &mut Host, chan: i64, speed: f64) -> Result<(), OpError> {
 fn tune_run(h: &mut Host, chan: i64, speed: f64) -> Result<f64, OpError> {
     let what = format!("channel {chan} at {} mm/min", g(speed));
     let ll = ifs(h).cfg.load_length;
-    let reached = match prim::feed_until_head(h, chan, ll, speed, &what) {
+    let fast = speed > ifs(h).cfg.load_speed;
+    let reached = match prim::feed_until_head(h, chan, ll, speed, &what, fast) {
         Ok(r) => r,
         Err(e) if is_ifs(&e) => {
             if !ifs(h).stop_requested {
@@ -283,7 +284,7 @@ fn tune_tube(h: &mut Host, chan: i64, other: i64, speed: f64) -> Result<f64, OpE
         let p = ifs(h).tune_progress.unwrap_or(0.);
         tune_note(h, p, &what);
         prim::select(h, chan)?;
-        if !prim::feed_until_head(h, chan, ll, speed, &what)? {
+        if !prim::feed_until_head(h, chan, ll, speed, &what, false)? {
             tune_check_present(h, chan)?;
             return Err(IfsError::new(format!("{what}: filament did not reach the toolhead"), true).into());
         }
@@ -293,7 +294,7 @@ fn tune_tube(h: &mut Host, chan: i64, other: i64, speed: f64) -> Result<f64, OpE
         last = t;
         prim::select(h, other)?;
         let r = (|| -> Result<(), OpError> {
-            let reached = match prim::feed_until_head(h, other, ll, speed, &what) {
+            let reached = match prim::feed_until_head(h, other, ll, speed, &what, false) {
                 Ok(r) => r,
                 Err(e) if is_ifs(&e) => {
                     if !ifs(h).stop_requested {
@@ -483,7 +484,7 @@ fn tune_cmd(h: &mut Host, gcmd: &GCodeCommand, mut d: Parts) -> CResult {
         let s = ifs(h);
         let msg = format!(
             "IFS: on Klipper firmware the feed speed stays {} mm/min and the tube pull-back {} mm (no stall detection on the feeder to find their limits)",
-            kiln_py::fmt_f(s.tuned.speed.filter(|v| *v != 0.).unwrap_or(s.cfg.load_speed), 0),
+            kiln_py::fmt_f(s.load_speed().0, 0),
             kiln_py::fmt_f(s.tube_len(), 0)
         );
         h.respond_info(&msg, true);
@@ -520,7 +521,10 @@ fn tune_cmd(h: &mut Host, gcmd: &GCodeCommand, mut d: Parts) -> CResult {
         super::refill::runout_restore(h, i);
     }
     r?;
-    let msg = format!("IFS tuning saved: {}", tune_summary(h));
+    let own = ifs(h).set_speed[Part::Tube as usize].filter(|_| d.speed).map_or(String::new(), |own| {
+        format!("; your IFS_SPEED TUBE={} is used instead of the tuned speed (TUBE=0 forgets it)", kiln_py::fmt_f(own, 0))
+    });
+    let msg = format!("IFS tuning saved: {}{own}", tune_summary(h));
     h.respond_info(&msg, true);
     Ok(())
 }

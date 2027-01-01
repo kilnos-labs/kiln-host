@@ -13,10 +13,10 @@ Either way, Kiln OS starts Python klippy instead whenever kiln-host can't
 run your config and plugins, or fails.
 
 This tree is exported from the bleeding-edge branch of Kiln OS at commit
-5edb0ec7. Kiln OS's v1.3 line builds its `/usr/bin/kiln-host` from
+99354e91. Kiln OS's v1.3 line builds its `/usr/bin/kiln-host` from
 this source from v1.3.0-rc3 on: `rust/build.sh rust/kiln-host HOST_DIR`,
-without features, 6360492 bytes, sha256
-`991b91cf48e282f70b27f69bcba5baec46fb9a85c7833f72e486a2a9b5dc1e32`.
+without features, 6360496 bytes, sha256
+`93c40c58911489a1ee067982946283fcb0b6c240be6176afd4c7a30b28acef18`.
 
 ## What it is
 
@@ -57,8 +57,41 @@ written before each config read). This is checked against klippy in batch
 mode, on x86-64 and under qemu, with oracle cases on a Creator 5 config;
 it wasn't tested on its own on a printer.
 
-This update follows the changes for the Kiln OS test release after
-v1.3.1-rc8:
+This update follows the changes for Kiln OS v1.3.2-rc.1:
+
+- `IFS_SPEED` sets the speeds of loads and unloads: `TUBE=`, `NOZZLE=` and
+  `UNLOAD=` in mm/min, kept until `0` or `RESET=1`. Every load, unload, new
+  spool and eject says its speeds in the console and whether they are
+  standard, tuned or set by you.
+- New spools, ejects and slots without a measured distance use the tuned
+  speed too. A load or a new spool that fails at it goes on at the standard
+  one. On Klipper firmware such a feed goes in steps of at most 10 mm, so it
+  stops as close behind the toolhead sensor as before.
+- A slot picked with `IFS_MAP_TOOL` before a print starts counts for that
+  print, also when the IFS matches the other tools by color. It doesn't
+  carry over to the print after it, nor to one continued after a power cut.
+- `IFS_FEED LENGTH=` feeds no more than it says: on a tuned slot the fast
+  part came on top of it.
+- The console says at a print's start who purges at the color changes, and
+  every purge at the box says its length and rounds.
+- `RESUME_INTERRUPTED` reads lines without spaces (`G1X10Y5E1`). When a file
+  prints through lines it can't read (someone's own macros) and has gone to
+  another height since the saved state, the print can't be continued: it
+  would start at the old height, in the part. A lift in the first second
+  after the start sequence is noticed too.
+- The nozzle guard (1.2.1) watches again after a homing that failed. It
+  stayed off until Klipper was restarted.
+- From Kiln OS's macros, without a change here: the part fan after a print
+  (`KILN_END_FAN`), the longer retract at its end, and the cutter's
+  calibration.
+- `[ad5x_resume] home_all` (for delta printers) is refused when the config
+  is read, so Python klippy runs there.
+
+They are checked against klippy as below, but haven't run on a printer
+yet.
+
+The update before (bleeding-edge 5edb0ec7) followed the changes for Kiln
+OS v1.3.1-rc9:
 
 - The setup wizard's Z offset step runs `patch_clean_gcode` (in
   `[ad5x_setup]`) before every test patch after the first: on the AD5X a
@@ -72,8 +105,8 @@ v1.3.1-rc8:
 They are checked against klippy as below, but haven't run on a printer
 yet.
 
-The update before (bleeding-edge af70bc84) followed the changes for Kiln
-OS v1.3.1-rc8:
+Before it (bleeding-edge af70bc84) came the changes for Kiln OS
+v1.3.1-rc8:
 
 - `RESUME_INTERRUPTED`: a Z offset step made in a pause is kept through a
   power cut. If the steps of that pause add up to more than 0.1 mm down,
@@ -93,7 +126,7 @@ OS v1.3.1-rc8:
 They are checked against klippy as below, but haven't run on a printer
 yet.
 
-Before it (bleeding-edge fd02b42e) came the changes for Kiln OS
+Before that (bleeding-edge fd02b42e) came the changes for Kiln OS
 v1.3.1-rc7:
 
 - The IFS picks the loaded slots by how different two colors look
@@ -252,11 +285,11 @@ Measured by the tests (details in [docs/TESTING.md](docs/TESTING.md)):
   on the printer's MIPS build (under qemu). Float traces are bit-identical
   on x86-64 and within 3 ulp on MIPS, where the printer's math library
   rounds a few functions differently.
-- 461 config cases give the same results as klippy.
-- 457 Rust tests pass (`cargo test --workspace` with the test-harness
+- 462 config cases give the same results as klippy.
+- 462 Rust tests pass (`cargo test --workspace` with the test-harness
   features).
-- 311 live replay scenarios match klippy's traces.
-- 2547 of 2547 items of Kiln OS's own Python are covered (tested or
+- 352 live replay scenarios match klippy's traces.
+- 2668 of 2668 items of Kiln OS's own Python are covered (tested or
   justified).
 - The oracle checks also run on the MIPS build under qemu.
 

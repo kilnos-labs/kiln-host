@@ -14,7 +14,7 @@ use kiln_serial::log;
 use kiln_template::value::Value;
 
 use super::mcu;
-use super::model::{self, IfsError, PRIME_AT_PRINT_MARGIN, PURGE_OUT_MARGIN, WHEEL_STILL, WHEEL_TURNS};
+use super::model::{self, IfsError, PRIME_AT_PRINT_MARGIN, PURGE_OUT_MARGIN, SET_BY_USER, SpeedOption, WHEEL_STILL, WHEEL_TURNS};
 use super::prim::{self, fmt, OpError};
 use super::run::{self, Fail, Opts};
 use super::state::{self, ifs};
@@ -334,7 +334,15 @@ pub(super) fn unload_len(h: &mut Host, chan: i64, length: Option<f64>) -> Result
     let s = ifs(h);
     let length = length.filter(|l| *l != 0.).unwrap_or_else(|| s.unload_len());
     let mcu = s.is_mcu_mode;
-    let speed = s.cfg.unload_speed;
+    let (speed, source) = s.unload_speed();
+    let tube = s.tube_len();
+    let f = |v: f64| kiln_py::fmt_f(v, 0);
+    let mut said = format!("IFS: unloading slot {chan}: {} mm/min out of the toolhead ({source})", f(speed));
+    if tube != 0. {
+        let (ts, source) = s.tube_speed();
+        said += &format!(", {} mm/min back through the tube ({source})", f(ts));
+    }
+    h.respond_info(&said, true);
     prim::select(h, chan)?;
     prim::track(h, Some("unloading"), Some("unloading"), Some(chan));
     let mut p = old_new(chan, 0);
@@ -367,14 +375,11 @@ pub(super) fn unload_len(h: &mut Host, chan: i64, length: Option<f64>) -> Result
     wait_moves(h);
     let ut = ifs(h).cfg.unload_timeout;
     prim::wait_ready(h, ut, &what)?;
-    let s = ifs(h);
-    let tube = s.tube_len();
-    // self._tube_speed(): self.tuned['speed'] or self.retract_speed
-    let tube_speed = s.tuned.speed.filter(|v| *v != 0.).unwrap_or(s.cfg.retract_speed);
+    let tube_speed = ifs(h).tube_speed().0;
     if tube != 0. {
         let turned = mcu && mcu::wheel_span(h) >= WHEEL_TURNS;
-        prim::unload_start(h, chan, tube, tube_speed, None, false)?;
-        prim::wait_ready(h, ut, &what)?;
+        let slow = ifs(h).cfg.retract_speed;
+        prim::pull_tube(h, chan, tube, tube_speed, slow, ut, &what)?;
         if turned && mcu::wheel_span(h) < WHEEL_STILL {
             mcu::check_pulled(h, chan, tube, tube_speed, &what)?;
         }
@@ -871,11 +876,20 @@ fn swap(h: &mut Host, old: i64, new: i64, a: SwapArgs) -> Result<(), OpError> {
         super::strand::note_move(h, 0, new)?;
     }
     prim::select(h, new)?;
-    let (ll, ls) = {
-        let c = &ifs(h).cfg;
-        (c.load_length, c.load_speed)
-    };
-    prim::load(h, new, ll, ls)?;
+    let (fast, speed, mut said) = ifs(h).load_plan(new);
+    let (nozzle, mut source) = ifs(h).push_speed();
+    // purge_flow_<type> is the user's too
+    let push_speed = if a.purge { purge_speed(h, known, new, nozzle) } else { nozzle };
+    if push_speed != nozzle {
+        source = SET_BY_USER;
+    }
+    let c = &ifs(h).cfg;
+    let (ll, into) = (c.load_length, if a.purge { c.push_length } else { c.prime_length + compensation });
+    if into != 0. {
+        said += &format!(", {} mm/min into the nozzle ({source})", kiln_py::fmt_f(push_speed, 0));
+    }
+    h.respond_info(&format!("IFS: loading slot {new}: {said}"), true);
+    prim::load(h, new, ll, speed, fast, false)?;
     if !a.purge {
         prime(h, old, new, at_print, compensation)?;
         ifs(h).swap_open = None;
@@ -916,15 +930,23 @@ fn swap(h: &mut Host, old: i64, new: i64, a: SwapArgs) -> Result<(), OpError> {
             }
         };
         h.respond_info(&msg, true);
+    } else {
+        // What this purge will push out
+        let mut mm = rounds as f64 * (push_length + flush);
+        if ifs(h).cfg.sensor_purge {
+            let scale = nozzle_scale(h);
+            let c = &ifs(h).cfg;
+            mm = c.push_length + scale * (c.purge_confirm + c.purge_finish);
+        }
+        let slots = if old != 0 { format!("{old} to {new}") } else { new.to_string() };
+        let s = if rounds == 1 { "" } else { "s" };
+        h.respond_info(&format!("IFS: purge {} mm for slot {slots}, {rounds} round{s}", kiln_py::fmt_f(mm, 0)), true);
     }
     ifs(h).first_purge = false;
     let plan = plan.unwrap_or_else(|| vec![(push_length, flush); rounds.max(0) as usize]);
     let rounds = plan.len() as i64;
-    let (ps, fs) = {
-        let c = &ifs(h).cfg;
-        (c.push_speed, c.flush_speed)
-    };
-    let ps = purge_speed(h, known, new, ps);
+    let ps = push_speed;
+    let fs = ifs(h).cfg.flush_speed;
     let fs = purge_speed(h, known, new, fs);
     for (rnd, (push, flush)) in (1..).zip(plan) {
         prim::track(h, Some("purging"), Some("loading"), Some(new));
@@ -981,8 +1003,9 @@ fn purge_out_strand(h: &mut Host, old: i64, new: i64) -> Result<f64, OpError> {
         "ifs: slot {old} ran empty at the IFS with its strand in the toolhead: purging it out at the box (at most {} mm)",
         fmt(limit)
     ));
-    let before = if new != 0 { format!(" before loading slot {new}") } else { String::new() };
-    h.respond_info(&format!("IFS: slot {old} ran out at the IFS: purging the rest of its filament at the purge box{before}"), true);
+    let before = if new != 0 { format!(", before loading slot {new}") } else { String::new() };
+    let most = kiln_py::fmt_f(limit, 0);
+    h.respond_info(&format!("IFS: slot {old} ran out at the IFS: purging the rest of its filament at the purge box, up to about {most} mm{before}"), true);
     prim::track(h, Some("purging"), Some("unloading"), Some(old));
     let mut p = old_new(old, new);
     p.extend([("ROUND", Param::I(1)), ("ROUNDS", Param::I(2))]);
@@ -995,7 +1018,7 @@ fn purge_out_strand(h: &mut Host, old: i64, new: i64) -> Result<f64, OpError> {
         // Up into the extruder first, with the new strand behind it: the gap
         // between them, then as a load does
         prim::select(h, old)?;
-        let (gap, pl, ps) = (ifs(h).end_gap, ifs(h).cfg.push_length, ifs(h).cfg.push_speed);
+        let (gap, pl, ps) = (ifs(h).end_gap, ifs(h).cfg.push_length, ifs(h).push_speed().0);
         if gap > 0. {
             prim::push(h, old, gap, ps)?;
         }
@@ -1071,7 +1094,7 @@ fn prime(h: &mut Host, old: i64, new: i64, at_print: bool, compensation: f64) ->
     wait_moves(h);
     ensure_hot(h)?;
     if insert_length != 0. {
-        let ps = ifs(h).cfg.push_speed;
+        let ps = ifs(h).push_speed().0;
         prim::push(h, new, insert_length, ps)?;
     }
     prim::release(h, new)?;
@@ -1152,12 +1175,14 @@ pub fn op_text(e: &OpError) -> String {
 #[optimize(size)]
 fn eject(h: &mut Host, chan: i64) -> Result<(), OpError> {
     prim::select(h, chan)?;
-    let (el, es, et) = {
+    let (es, source) = ifs(h).spool_speed(SpeedOption::Eject);
+    h.respond_info(&format!("IFS: ejecting slot {chan}: {} mm/min back through the tube ({source})", kiln_py::fmt_f(es, 0)), true);
+    let (el, et) = {
         let c = &ifs(h).cfg;
-        (c.eject_length, c.eject_speed, c.eject_timeout)
+        (c.eject_length, c.eject_timeout)
     };
-    prim::unload_start(h, chan, el, es, Some(et), false)?;
-    prim::wait_ready(h, et, &format!("eject channel {chan}"))?;
+    let slow = ifs(h).cfg.eject_speed;
+    prim::pull_tube(h, chan, el, es, slow, et, &format!("eject channel {chan}"))?;
     let s = ifs(h);
     if chan == s.tube_left {
         s.tube_left = 0;

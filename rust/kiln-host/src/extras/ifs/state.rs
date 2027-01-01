@@ -4,10 +4,14 @@
 //! _close_find, _refuse_blocked) and the auto-refill matching
 //! (_refill_candidates, _refill_backups, _refill_check_backup).
 
+use std::collections::BTreeMap;
+
 use kiln_config::modules::gcode_macro::Template;
 use kiln_config::modules::kiln_ifs::Ifs as IfsShape;
 
-use super::model::{self, Material, MAP_MODES, MAX_CHANNELS, MAX_SLOTS, REFILL_MATCHES, SAVED_SOURCES, UNIT_CHANNELS};
+use super::model::{
+    self, Fast, Material, Part, SpeedOption, MAP_MODES, MAX_CHANNELS, MAX_SLOTS, REFILL_MATCHES, SAVED_SOURCES, SET_BY_USER, SPEED_LIMITS, UNIT_CHANNELS,
+};
 use crate::extras::kiln_materials::{load_material, saved_text};
 use crate::gcode::{cerr, CResult};
 use crate::printer::Host;
@@ -238,6 +242,11 @@ pub struct Ifs {
     pub materials: [Material; MAX_SLOTS],
     /// slicer tool n -> channel, one per tool
     pub tool_map: Vec<i64>,
+    /// IFS_MAP_TOOL before a print: tool -> slot, for the next print
+    /// (loaded mode matches the other tools), then the running print's
+    pub picks: BTreeMap<usize, i64>,
+    pub print_picks: BTreeMap<usize, i64>,
+    pub picks_said: bool,
     pub map_mode: String,
     pub zmod_prev: Option<String>,
     /// last_status (dict order; F13's fields, or MCU mode's five)
@@ -284,6 +293,9 @@ pub struct Ifs {
     pub file_prefetch: Option<super::file_scan::Prefetch>,
     pub heat_wait: Option<f64>,
     pub tuned: Tuned,
+    /// self.set_speed: what IFS_SPEED set per Part (None: tuned, else the
+    /// [ifs] option)
+    pub set_speed: [Option<f64>; 3],
     pub tune_progress: Option<f64>,
     pub first_swap_pending: bool,
     /// self.first_purge: the swap running is the print's first load
@@ -336,6 +348,9 @@ pub struct Ifs {
     /// slots (a mask) whose pre-feed didn't end at the toolhead sensor: the
     /// tip may sit where the tubes meet (strand.rs clear_way)
     pub prefeed_short: i64,
+    /// slots (a mask) whose new spool was not pre-fed (MCU mode, filament in
+    /// the toolhead): still at the IFS, for load_plan. Not saved
+    pub not_fed: i64,
     /// "both use slot n": when to look (0. not), and what this print's
     /// console has already
     pub shared_due: f64,
@@ -389,6 +404,9 @@ impl Ifs {
             saved_source: None,
             materials: Default::default(),
             tool_map: (1..=count).collect(),
+            picks: BTreeMap::new(),
+            print_picks: BTreeMap::new(),
+            picks_said: false,
             map_mode: "fixed".into(),
             zmod_prev: None,
             last_status: Vec::new(),
@@ -423,6 +441,7 @@ impl Ifs {
             file_prefetch: None,
             heat_wait: None,
             tuned: Tuned::default(),
+            set_speed: [None; 3],
             tune_progress: None,
             first_swap_pending: false,
             first_purge: false,
@@ -452,6 +471,7 @@ impl Ifs {
             mcu_stop_at: None,
             wheel_seen: None,
             prefeed_short: 0,
+            not_fed: 0,
             shared_due: 0.,
             shared_said: Vec::new(),
             not_ported_seen: Vec::new(),
@@ -534,7 +554,7 @@ impl Ifs {
     pub fn slot_temp(&self, chan: i64) -> Option<f64> {
         crate::extras::kiln_materials::material_temp(&self.materials[(chan - 1) as usize], |t| self.cfg.material_temp(t))
     }
-    // IFS._unload_len, _tube_len, _tube_speed (a tuned 0 is never saved)
+    // IFS._unload_len, _tube_len (a tuned 0 is never saved)
     #[optimize(size)]
     pub fn unload_len(&self) -> f64 {
         self.tuned.unload_dist.filter(|v| *v != 0.).unwrap_or(self.cfg.unload_length)
@@ -542,6 +562,99 @@ impl Ifs {
     #[optimize(size)]
     pub fn tube_len(&self) -> f64 {
         self.tuned.tube_unload.filter(|v| *v != 0.).unwrap_or(self.cfg.retract_length)
+    }
+    /// getattr(self, option)
+    #[optimize(size)]
+    fn speed_option(&self, option: SpeedOption) -> f64 {
+        let c = &self.cfg;
+        match option {
+            SpeedOption::Load => c.load_speed,
+            SpeedOption::Unload => c.unload_speed,
+            SpeedOption::Retract => c.retract_speed,
+            SpeedOption::Push => c.push_speed,
+            SpeedOption::Prefeed => c.prefeed_speed,
+            SpeedOption::Eject => c.eject_speed,
+        }
+    }
+    /// IFS._speed: (mm/min, where from): what IFS_SPEED set for the part,
+    /// else the tuned speed, else the [ifs] option
+    #[optimize(size)]
+    pub fn speed(&self, part: Option<Part>, option: SpeedOption, tuned: Option<f64>) -> (f64, &'static str) {
+        if let Some(own) = part.and_then(|p| self.set_speed[p as usize]) {
+            return (own, SET_BY_USER);
+        }
+        if let Some(t) = tuned.filter(|v| *v != 0.) {
+            return (t, "tuned");
+        }
+        let value = self.speed_option(option);
+        (value, if value == option.standard() { "standard" } else { SET_BY_USER })
+    }
+    /// self._speed('tube', 'load_speed', self.tuned['speed'])
+    #[optimize(size)]
+    pub fn load_speed(&self) -> (f64, &'static str) {
+        self.speed(Some(Part::Tube), SpeedOption::Load, self.tuned.speed)
+    }
+    /// self._speed('tube', 'retract_speed', self.tuned['speed']); its first
+    /// is IFS._tube_speed
+    #[optimize(size)]
+    pub fn tube_speed(&self) -> (f64, &'static str) {
+        self.speed(Some(Part::Tube), SpeedOption::Retract, self.tuned.speed)
+    }
+    /// self._speed('nozzle', 'push_speed')
+    #[optimize(size)]
+    pub fn push_speed(&self) -> (f64, &'static str) {
+        self.speed(Some(Part::Nozzle), SpeedOption::Push, None)
+    }
+    /// self._speed('unload', 'unload_speed')
+    #[optimize(size)]
+    pub fn unload_speed(&self) -> (f64, &'static str) {
+        self.speed(Some(Part::Unload), SpeedOption::Unload, None)
+    }
+    /// IFS._spool_speed: a spool going in or out (Prefeed, Eject): the tuned
+    /// speed only in place of the standard one and when it is higher, and not
+    /// in MCU mode (tuned on stock firmware, which notices a stall)
+    #[optimize(size)]
+    pub fn spool_speed(&self, option: SpeedOption) -> (f64, &'static str) {
+        let value = self.speed_option(option);
+        let faster = self.tuned.speed.filter(|t| *t > value && value == option.standard() && !self.is_mcu_mode);
+        self.speed(Some(Part::Tube), option, faster)
+    }
+    /// IFS._load_limit: load_timeout, longer for a speed set below
+    /// load_speed
+    #[optimize(size)]
+    pub fn load_limit(&self) -> f64 {
+        let scale = self.set_speed[Part::Tube as usize].map_or(1., |own| kiln_motion::py::max2(1., self.cfg.load_speed / own));
+        self.cfg.load_timeout * scale
+    }
+    /// IFS._load_plan: how slot chan, selected, is fed to the toolhead:
+    /// (the fast first part or None, the speed of the rest, the console's
+    /// text). Fast to a little short of the slot's measured distance; all
+    /// the way when that isn't measured, or not from where the strand is (a
+    /// new spool, still at the IFS or not pre-fed up to the sensor); that in
+    /// MCU mode only at a set speed
+    #[optimize(size)]
+    pub fn load_plan(&self, chan: i64) -> (Option<Fast>, f64, String) {
+        let f = |v: f64| kiln_py::fmt_f(v, 0);
+        let ls = self.cfg.load_speed;
+        let (mut speed, mut source) = self.load_speed();
+        if speed > ls && self.cfg.head_sensor.is_some() {
+            let dist = self.tuned.load_dist[(chan - 1) as usize].filter(|d| *d != 0.);
+            let new = self.prefeed_short | self.not_fed | self.st("ffs_channels_insert").unwrap_or(0) as i64;
+            if let Some(dist) = dist.filter(|_| !self.mask(Some(new)).contains(&chan)) {
+                let length = dist - kiln_motion::py::max2(self.cfg.tune_load_margin, 0.15 * dist);
+                if length > 0. {
+                    let said = format!("{} mm/min through the tube ({source}), {} for the last {} mm", f(speed), f(ls), f(dist - length));
+                    return (Some((speed, Some(length))), ls, said);
+                }
+            } else if source == SET_BY_USER || !self.is_mcu_mode {
+                return (Some((speed, None)), ls, format!("{} mm/min through the tube ({source})", f(speed)));
+            }
+        }
+        if speed > ls || (speed < ls && source != SET_BY_USER) {
+            // No fast part possible; a tuned speed never slows a load down
+            (speed, source) = self.speed(None, SpeedOption::Load, None);
+        }
+        (None, speed, format!("{} mm/min through the tube ({source})", f(speed)))
     }
     // IFS._refill_candidates
     #[optimize(size)]
@@ -644,6 +757,9 @@ impl Host {
         kiln_serial::log::info(&format!("ifs: {count} channels"));
         s.count = count;
         s.tool_map = model::remap_tool_map(&s.tool_map, count);
+        for picks in [&mut s.picks, &mut s.print_picks] {
+            picks.retain(|&t, c| (t as i64) < count && *c <= count);
+        }
         if s.channel > count {
             // Loaded from a unit that is not on the link now: the record
             // (ifs_loaded) is kept for when it comes back
@@ -801,6 +917,7 @@ impl Host {
             flush: positive_num(get("ifs_flush")),
             load_dist: std::array::from_fn(|i| positive_num(get(&model::load_dist_var(i as i64 + 1)))),
         };
+        s.set_speed = SPEED_LIMITS.map(|(_, _, var, low, high)| positive_num(get(var)).filter(|v| low <= *v && *v <= high));
         Ok(())
     }
 

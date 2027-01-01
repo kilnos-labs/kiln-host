@@ -55,12 +55,12 @@ pub fn plugin_module(name: &str) -> Option<Module> {
 /// the port follows (stage 8 tier N): another version of the file (a
 /// plugin update) is refused as not ported, never run with the old
 /// port's logic. kiln-spoolman 1.1.1 (690c6eb) extras/spoolman_slots.py;
-/// Kiln's nozzle-guard 1.2.0 (master 624195f3) extras/ad5x_nozzle_guard.py (since
+/// Kiln's nozzle-guard 1.2.1 (9489cfe3) extras/ad5x_nozzle_guard.py (since
 /// stage 8 H1: a Kiln merge that changes the file refuses until it is
 /// ported again; rust test native_sha_tree checks it against the tree).
 pub const NATIVE_SHA256: [(&str, &str); 2] = [
     ("spoolman_slots", "120132586efc1d5e7dc947f849e0bbead0fda1c6bec2c70f8ee1f580a3e7d14a"),
-    ("ad5x_nozzle_guard", "26b14df4c4821c6aa51ce97f603b457aff0012f48d8e4f25e34d11d86b8e3de1"),
+    ("ad5x_nozzle_guard", "9a8aa713030bcb29535d8b6a55380eaaf73b7394a7fcccb70a167099d88ae38b"),
 ];
 
 // ---- Stage 8 ----
@@ -79,7 +79,7 @@ pub const HOSTS: [&str; 2] = ["klippy", "kiln-host"];
 /// HOST_FILE: S61klipper's record of the host it started
 pub const HOST_FILE: &str = "/run/ad5x/klipper-host";
 /// NATIVE_SHA256's modules: (module, plugin, plugin version)
-pub const NATIVE_INFO: [(&str, &str, &str); 2] = [("spoolman_slots", "spoolman", "1.1.1"), ("ad5x_nozzle_guard", "nozzle-guard", "1.2.0")];
+pub const NATIVE_INFO: [(&str, &str, &str); 2] = [("spoolman_slots", "spoolman", "1.1.1"), ("ad5x_nozzle_guard", "nozzle-guard", "1.2.1")];
 /// KLIPPY_ONLY: catalog plugins that run on Python klippy only
 pub const KLIPPY_ONLY: [(&str, &str); 2] = [
     ("afc", "AFC changes klippy's and Kiln's IFS objects at run time"),
@@ -3591,13 +3591,14 @@ fn nozzle_guard_load_config(p: &mut Printer, config: &ConfigWrapper) -> Result<O
         }),
     );
     // runtime handlers: weight samples, homing begin and end, a file
-    // loaded for printing (nozzle-guard 1.1.0)
+    // loaded for printing (nozzle-guard 1.1.0), a failed homing's motors off (1.2.1)
     for ev in [
         "ad5x_weight:sample",
         "homing:homing_move_begin",
         "homing:home_rails_begin",
         "homing:homing_move_end",
         "homing:home_rails_end",
+        "stepper_enable:motor_off",
         "virtual_sdcard:reset_file",
     ] {
         plugin_event_handler(p, ev, Rc::new(|_p: &mut Printer, _| Ok(None)));
@@ -4075,7 +4076,7 @@ mod tests {
             assert!(NATIVE_INFO.iter().any(|(n, _, _)| *n == m), "{m} has no NATIVE_INFO");
         }
         let guard: Json = crate::pyjson::loads(&std::fs::read_to_string(format!("{root}/data/plugins/nozzle-guard/plugin.json")).unwrap()).unwrap();
-        assert_eq!(guard["version"], "1.2.0");
+        assert_eq!(guard["version"], "1.2.1");
         let want = std::fs::read_to_string(format!("{root}/data/host/native-ports.json")).unwrap();
         assert_eq!(format!("{}\n", native_ports_json()), want);
         assert_eq!(record_ports(Some(&crate::pyjson::loads(&want).unwrap())).len(), 2);

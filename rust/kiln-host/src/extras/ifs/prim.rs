@@ -12,7 +12,7 @@ use kiln_motion::gcode::{Check, GCodeCommand, Num};
 use kiln_motion::CommandError;
 
 use super::backend;
-use super::model::IfsError;
+use super::model::{Fast, IfsError};
 use super::state::ifs;
 use super::run::{self, Fail, Opts};
 use crate::gcode::CResult;
@@ -222,14 +222,36 @@ pub fn unload_start(h: &mut Host, chan: i64, length: f64, speed: f64, timeout: O
     backend(h).unload_start(h, chan, length, speed, timeout, extrude)
 }
 
-// IFS._feed_until_head: true when the head sensor saw the filament;
-// self.last_feed the mm fed
+// IFS._pull_tube: pull slot chan's strand LENGTH mm back through the tube at
+// SPEED; one that stalls above SLOW (the speed without tuning): F15, and once
+// more at SLOW
 #[optimize(size)]
-pub fn feed_until_head(h: &mut Host, chan: i64, length: f64, speed: f64, what: &str) -> Result<bool, OpError> {
+pub fn pull_tube(h: &mut Host, chan: i64, length: f64, speed: f64, slow: f64, timeout: f64, what: &str) -> Result<(), OpError> {
+    unload_start(h, chan, length, speed, Some(timeout), false)?;
+    match wait_ready(h, timeout, what) {
+        Err(OpError::Fault(e)) if speed > slow => {
+            kiln_serial::log::info(&format!("ifs: {}", e.msg));
+            let f = |v: f64| kiln_py::fmt_f(v, 0);
+            h.respond_info(&format!("IFS: slot {chan} stalled at {} mm/min on its way back, pulling again at {}", f(speed), f(slow)), true);
+            super::serial::request(h, super::serial::fcode::RESET)?;
+            let st = ifs(h).cfg.select_timeout;
+            super::stock::wait_ready_ex(h, st, what, true)?;
+            unload_start(h, chan, length, slow, Some(timeout), false)?;
+            wait_ready(h, timeout, what)
+        }
+        r => r,
+    }
+}
+
+// IFS._feed_until_head: true when the head sensor saw the filament;
+// self.last_feed the mm fed. fast: SPEED is above load_speed (MCU mode:
+// shorter moves)
+#[optimize(size)]
+pub fn feed_until_head(h: &mut Host, chan: i64, length: f64, speed: f64, what: &str, fast: bool) -> Result<bool, OpError> {
     track(h, Some("feeding"), Some("loading"), Some(chan));
     let start = h.monotonic();
     ifs(h).last_feed = 0.;
-    backend(h).feed_until_head(h, chan, length, speed, what, start)
+    backend(h).feed_until_head(h, chan, length, speed, what, start, fast)
 }
 
 // IFS._retract_until_clear: the mm retracted until the head sensor
@@ -241,23 +263,24 @@ pub fn retract_until_clear(h: &mut Host, chan: i64, length: f64, speed: f64, wha
     backend(h).retract_until_clear(h, chan, length, speed, what, extrude, must_clear, start)
 }
 
-// IFS._fast_load: the tuned load's fast part; true if the filament
-// already reached the sensor
+/// A load's error when the whole length went in and the toolhead sensor
+/// saw nothing
 #[optimize(size)]
-pub fn fast_load(h: &mut Host, chan: i64) -> Result<bool, OpError> {
-    let s = ifs(h);
-    let dist = s.tuned.load_dist[(chan - 1) as usize];
-    // self.tuned['speed'] or self.load_speed
-    let speed = s.tuned.speed.filter(|v| *v != 0.).unwrap_or(s.cfg.load_speed);
-    let Some(dist) = dist.filter(|d| *d != 0.) else { return Ok(false) };
-    if s.cfg.head_sensor.is_none() {
-        return Ok(false);
+pub fn length_limit(chan: i64, length: f64) -> OpError {
+    IfsError::new(format!("load channel {chan}: no filament at the toolhead after {} mm (length limit)", fmt(length)), true).into()
+}
+
+// IFS._fast_load: a load's first part (load_plan): NEAR mm, or up to
+// LENGTH, at its speed; true if the filament already reached the sensor
+#[optimize(size)]
+pub fn fast_load(h: &mut Host, chan: i64, length: f64, (speed, near): Fast) -> Result<bool, OpError> {
+    if let Some(near) = near {
+        return feed_until_head(h, chan, near, speed, &format!("fast load channel {chan}"), true);
     }
-    let length = dist - kiln_motion::py::max2(s.cfg.tune_load_margin, 0.15 * dist);
-    if length <= 0. || speed <= s.cfg.load_speed {
-        return Ok(false);
+    if !feed_until_head(h, chan, length, speed, &format!("load channel {chan}"), true)? {
+        return Err(length_limit(chan, length));
     }
-    feed_until_head(h, chan, length, speed, &format!("fast load channel {chan}"))
+    Ok(true)
 }
 
 /// IFS.NO_HEAD_MCU
@@ -289,9 +312,20 @@ pub fn release_after_error(h: &mut Host, chan: i64) -> Result<(), OpError> {
     release(h, chan)
 }
 
-// IFS._load
+/// IFS._load_tries' retries: load_retries; 0: still one try at the load's own
+/// speed after a fast one
 #[optimize(size)]
-pub fn load(h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
+pub fn load_retries(h: &mut Host, fast: Option<Fast>) -> i64 {
+    match ifs(h).cfg.load_retries {
+        0 => fast.is_some() as i64,
+        n => n,
+    }
+}
+
+// IFS._load. fast: its first part (load_plan); total: a try feeds length at
+// most with that part, not after it
+#[optimize(size)]
+pub fn load(h: &mut Host, chan: i64, length: f64, speed: f64, fast: Option<Fast>, total: bool) -> Result<(), OpError> {
     if ifs(h).is_mcu_mode && ifs(h).cfg.head_sensor.is_none() {
         return Err(IfsError::new(format!("load channel {chan}: {NO_HEAD_MCU}"), false).into());
     }
@@ -309,7 +343,13 @@ pub fn load(h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpEr
     let s = ifs(h);
     s.load_fed = false;
     s.prefeed_short &= !(1 << (chan - 1));
-    let r = backend(h).load(h, chan, length, speed);
+    s.not_fed &= !(1 << (chan - 1));
+    // the mm after the fast part
+    let left = match fast {
+        Some((_, Some(near))) if total && near != 0. => length - near,
+        _ => length,
+    };
+    let r = backend(h).load(h, chan, length, speed, fast, left);
     // Not stock: stock (and Kiln before) raised with the lane still fed,
     // its tip in the 4-in-1 merge, where the next slot's load jammed on it
     // (Discord report #17, Kiln ifs-fixes-131). Pulled back first; the
@@ -503,17 +543,20 @@ fn cmd_feed(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let chan = get_channel(h, gcmd)?;
     super::strand::refuse_tube_left(h, chan)?;
     refuse_no_head_mcu(h)?;
-    let (dl, ds) = {
-        let c = &ifs(h).cfg;
-        (c.load_length, c.load_speed)
-    };
+    let dl = ifs(h).cfg.load_length;
     let length = gcmd.get_float("LENGTH", Some(Some(dl)), Check::above(0.))?.unwrap();
-    let speed = gcmd.get_float("SPEED", Some(Some(ds)), Check::above(0.))?.unwrap();
+    let speed = gcmd.get_float("SPEED", Some(None), Check::above(0.))?;
     run_runout_off(h, "feed", chan, |h| {
         if ifs(h).is_mcu_mode {
             select(h, chan)?;
         }
-        load(h, chan, length, speed)
+        if let Some(speed) = speed {
+            return load(h, chan, length, speed, None, false);
+        }
+        let (fast, rest, _) = ifs(h).load_plan(chan);
+        // (LENGTH ends within the fast part: all of it fast)
+        let fast = fast.map(|(s, near)| (s, near.filter(|n| *n <= length - 1.)));
+        load(h, chan, length, rest, fast, true)
     })
 }
 

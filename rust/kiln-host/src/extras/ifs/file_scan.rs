@@ -13,6 +13,7 @@
 //! executor thread when the file is opened (`prefetch`); the print start
 //! takes it if the file is unchanged, else reads in the reactor as klippy.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 
@@ -268,7 +269,7 @@ fn slot_costs(mtype: Option<&str>, color: Option<&str>, present: &[i64], materia
 /// sharing; the existing print-start warning reports different filaments
 /// mapped to one slot. Unused/virtual tools do not reserve slots.
 #[optimize(size)]
-fn loaded_map(types: &[String], colours: &[String], used: &[String], loaded: &[i64], materials: &[Material], count: usize) -> (Vec<i64>, bool) {
+fn loaded_map(types: &[String], colours: &[String], used: &[String], loaded: &[i64], materials: &[Material], count: usize, picks: &BTreeMap<usize, i64>) -> (Vec<i64>, bool) {
     let mut new: Vec<i64> = (0..count).map(|t| loaded[t % loaded.len()]).collect();
     let mut requests = vec![None; count];
     for t in 0..count {
@@ -284,6 +285,10 @@ fn loaded_map(types: &[String], colours: &[String], used: &[String], loaded: &[i
     }
     let mut groups: Vec<Vec<usize>> = vec![];
     for t in used_tools(used, 0..count) {
+        // (a picked tool keeps no slot from the others)
+        if picks.contains_key(&t) {
+            continue;
+        }
         let Some((mtype, color)) = &requests[t] else { continue };
         let rgb = color.and_then(model::parse_color);
         let same = if mtype.is_some() && rgb.is_some() {
@@ -304,13 +309,23 @@ fn loaded_map(types: &[String], colours: &[String], used: &[String], loaded: &[i
         let (mtype, color) = requests[tools[0]].as_ref().unwrap();
         slot_costs(mtype.as_deref(), *color, loaded, materials)
     }).collect();
-    let Some(assignment) = bounded_assignment(&costs) else { return (new, true) };
-    for (tools, column) in groups.iter().zip(assignment) {
+    let assignment = bounded_assignment(&costs);
+    for (tools, &column) in groups.iter().zip(assignment.iter().flatten()) {
         for &t in tools {
             new[t] = loaded[column];
         }
     }
-    (new, false)
+    for (&t, &slot) in picks {
+        new[t] = slot;
+    }
+    (new, assignment.is_none())
+}
+
+// IFS._idle_map: the map between prints: each tool its own slot, and the
+// slots picked for the next print
+#[optimize(size)]
+fn idle_map(s: &super::state::Ifs) -> Vec<i64> {
+    s.tools().map(|t| s.picks.get(&t).copied().unwrap_or(t as i64 + 1)).collect()
 }
 
 /// The file printing now: (klippy's path, where kiln-host reads it)
@@ -425,16 +440,28 @@ impl Host {
     }
 
     // IFS._map_loaded: prefer nearby distinct matches; allow closer sharing.
+    // A tool whose slot was picked before the print keeps the pick.
     #[optimize(size)]
     pub fn ifs_map_loaded(&mut self) -> Vec<i64> {
-        let loaded = ifs(self).present();
+        let s = ifs(self);
+        let loaded = s.present();
+        // Between prints the next print's picks, in one its own
+        let picks = if s.picks.is_empty() { s.print_picks.clone() } else { s.picks.clone() };
         if loaded.is_empty() {
+            for (t, slot) in picks {
+                s.tool_map[t] = slot;
+            }
             return loaded;
         }
         let (types, colours, used, _) = self.ifs_file_filaments();
         let s = ifs(self);
-        let (new, _) = loaded_map(&types, &colours, &used, &loaded, &s.materials, s.count as usize);
-        ifs(self).tool_map = new;
+        let (new, _) = loaded_map(&types, &colours, &used, &loaded, &s.materials, s.count as usize, &picks);
+        s.tool_map = new;
+        if !s.print_picks.is_empty() && !s.picks_said {
+            s.picks_said = true;
+            let said: Vec<String> = s.print_picks.iter().map(|(t, c)| format!("T{t} -> slot {c}")).collect();
+            self.respond_info(&format!("IFS: picked before the print: {}", said.join(", ")), true);
+        }
         loaded
     }
 
@@ -482,7 +509,7 @@ impl Host {
         let prev = s.zmod_prev.take().unwrap_or_default();
         s.map_mode = prev.clone();
         if prev == "fixed" {
-            s.tool_map = s.channels().collect();
+            s.tool_map = idle_map(s);
         }
         if self.printer.in_shutdown_state {
             return Ok(());
@@ -522,12 +549,15 @@ impl Host {
             s.refill_notice.clear();
             s.file_filaments_cache = None;
             s.file_filaments_warned = None;
+            // The slots picked for this print, and for no other
+            s.print_picks = std::mem::take(&mut s.picks);
+            s.picks_said = false;
             if s.map_mode == "loaded" {
                 self.ifs_map_loaded();
             }
             ifs(self).shared_said.clear();
             self.ifs_look_shared();
-            self.ifs_warn_no_flush();
+            self.ifs_say_purge();
         }
         let s = ifs(self);
         s.print_state = state.map(str::to_string);
@@ -540,10 +570,11 @@ impl Host {
             super::refill::refill_disarm(self, "the print ended");
             // Ended, cancelled or stopped by an error: nothing to resume
             super::run::resume_clear(self, "the print ended");
+            ifs(self).print_picks.clear();
         }
         let s = ifs(self);
-        if ended && s.tool_map.iter().copied().ne(s.channels()) {
-            s.tool_map = s.channels().collect();
+        if ended && s.tool_map != idle_map(s) {
+            s.tool_map = idle_map(s);
             self.respond_info("IFS: print ended, tool map reset", true);
         }
         Ok(())
@@ -743,10 +774,26 @@ mod tests {
         let materials: Vec<Material> = texts("slot_types").into_iter().zip(texts("slot_colours")).map(|(mtype, color)| Material {
             mtype: Some(mtype), color: Some(color), ..Material::default()
         }).collect();
+        // tool -> slot, picked before the print
+        let picks: BTreeMap<usize, i64> = case.get("picks").and_then(|v| v.as_object()).into_iter().flatten()
+            .map(|(t, c)| (t.parse().unwrap(), c.as_i64().unwrap())).collect();
         let loaded: Vec<i64> = case.get("loaded").map(|a| {
             a.as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect()
         }).unwrap_or_else(|| (1..=materials.len() as i64).collect());
-        loaded_map(&texts("types"), &texts("colours"), &texts("used"), &loaded, &materials, materials.len())
+        loaded_map(&texts("types"), &texts("colours"), &texts("used"), &loaded, &materials, materials.len(), &picks)
+    }
+
+    // test_ifs_matching.py: a picked tool keeps no slot from the other
+    #[test]
+    #[optimize(size)]
+    fn picked_tool_leaves_the_other_its_nearest() {
+        let mut case = serde_json::json!({
+            "slot_types": ["PLA", "PLA", "PLA"], "slot_colours": ["#F0F0F0", "#F8F8F8", "#FF0000"],
+            "types": ["PLA", "PLA"], "colours": ["#F5F5F5", "#F6F6F6"], "used": ["1", "1"]
+        });
+        assert_eq!(fixture_map(&case).0[..2], [1, 2]);
+        case["picks"] = serde_json::json!({"1": 3});
+        assert_eq!(fixture_map(&case).0[..2], [2, 3]);
     }
 
     #[test]
@@ -821,7 +868,7 @@ mod tests {
         let materials: Vec<Material> = v(&["#FF00F7", "#FFEB3B", "#00C8FF", "#FFFFFF"]).into_iter().map(|color| Material {
             mtype: Some("PLA".into()), color: Some(color), ..Material::default()
         }).collect();
-        assert_eq!(loaded_map(&types, &colours, &vec!["1".into(); 26], &[1, 2, 3, 4], &materials, 4), (vec![1, 2, 3, 4], false));
+        assert_eq!(loaded_map(&types, &colours, &vec!["1".into(); 26], &[1, 2, 3, 4], &materials, 4, &BTreeMap::new()), (vec![1, 2, 3, 4], false));
     }
 
     #[test]
@@ -832,7 +879,7 @@ mod tests {
             mtype: Some("PLA".into()), color: Some(color.clone()), ..Material::default()
         }).collect();
         let reversed: Vec<String> = colours.into_iter().rev().collect();
-        assert_eq!(loaded_map(&vec!["PLA".into(); 16], &reversed, &[], &(1..=16).collect::<Vec<i64>>(), &materials, 16), ((1..=16).rev().collect(), false));
+        assert_eq!(loaded_map(&vec!["PLA".into(); 16], &reversed, &[], &(1..=16).collect::<Vec<i64>>(), &materials, 16, &BTreeMap::new()), ((1..=16).rev().collect(), false));
     }
 
     #[test]

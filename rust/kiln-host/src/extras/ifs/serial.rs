@@ -196,7 +196,7 @@ impl Backend for SerialBackend {
         stock::unload_start(h, chan, length, speed)
     }
     #[optimize(size)]
-    fn feed_until_head(&self, h: &mut Host, chan: i64, length: f64, speed: f64, what: &str, start: f64) -> Result<bool, OpError> {
+    fn feed_until_head(&self, h: &mut Host, chan: i64, length: f64, speed: f64, what: &str, start: f64, _fast: bool) -> Result<bool, OpError> {
         stock::feed_until_head(h, chan, length, speed, what, start)
     }
     #[optimize(size)]
@@ -204,8 +204,8 @@ impl Backend for SerialBackend {
         stock::retract_until_clear(h, chan, length, speed, what, must_clear, start)
     }
     #[optimize(size)]
-    fn load(&self, h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
-        stock::load(h, chan, length, speed)
+    fn load(&self, h: &mut Host, chan: i64, length: f64, speed: f64, fast: Option<model::Fast>, left: f64) -> Result<(), OpError> {
+        stock::load(h, chan, length, speed, fast, left)
     }
     #[optimize(size)]
     fn push(&self, h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
@@ -232,7 +232,7 @@ fn open(h: &mut Host) -> Result<(), IfsError> {
         Ok(t) => t,
         Err(OpenError::Os(e)) => return Err(IfsError::new(kiln_serial::sys::py_oserror(&e, &port), false)),
         // kiln-host's own refusal of a real device (--allow-device)
-        Err(e) => return Err(IfsError { msg: e.py_str(&port), fault: false, not_ported: true }),
+        Err(e) => return Err(IfsError { msg: e.py_str(&port), fault: false, not_ported: true, timeout: false }),
     };
     let pfd = tty.poll_fd();
     link(h).fd = Some(tty);

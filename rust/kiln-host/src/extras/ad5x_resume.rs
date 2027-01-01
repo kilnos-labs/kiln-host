@@ -74,6 +74,7 @@ const Z_SAME: f64 = 0.02;
 const STEP_KEPT: f64 = 0.1;
 const LIFT_MOVED: &str = "the nozzle was being lifted or lowered when it stopped";
 const PAUSE_MOVED: &str = "Z moved after the print was paused";
+const OLD_PLACE: &str = "the file has gone on to another height since its place was saved, in lines Kiln can't read";
 const RESUME_MOVED: &str = "it was being continued and the nozzle was on its way up or down";
 /// Further than this (mm) off the axes: the steps don't tell where it stopped
 const XY_OFF: f64 = 5.;
@@ -117,6 +118,10 @@ pub struct Ad5xResume {
     pub lifted: Option<(f64, PyVal, u32)>,
     /// the G-code Z the file's last line left, None: it is moving Z
     pub line_z: Option<f64>,
+    /// a line that prints was understood (print_move); until then: E at the
+    /// first state (moved_on)
+    pub reads: bool,
+    pub first_e: Option<f64>,
     /// the nozzle isn't known to be at on_file's Z, the file refuses (offer)
     pub lifting: bool,
     /// ... where it goes: (G-code Z, position, mark)
@@ -372,6 +377,8 @@ pub fn load_config(p: &mut Printer, config: &ConfigWrapper) -> kiln_config::Resu
             stays_up: None,
             lifted: None,
             line_z: None,
+            reads: false,
+            first_e: None,
             lifting: false,
             z_line: false,
             ended_up: false,
@@ -613,6 +620,21 @@ pub fn check_state(st: &PyVal) -> R<Option<String>> {
         if !ok {
             return why("bad IFS state");
         }
+    }
+    let lay = get("layer");
+    if !matches!(lay, PyVal::None) {
+        let count = |n: &PyVal| match n {
+            PyVal::Int(i) => *i >= 0,
+            PyVal::BigInt(b) => !b.starts_with('-'),
+            _ => false,
+        };
+        if !matches!(lay, PyVal::List(l) if l.len() == 2 && l.iter().all(count)) {
+            return why("bad layer");
+        }
+    }
+    let top = get("top_z");
+    if !matches!(top, PyVal::None) && !finite_num(top)? {
+        return why("bad top_z");
     }
     Ok(None)
 }
@@ -1297,7 +1319,7 @@ fn disconnect(h: &mut Host) {
 fn at_exit(h: &mut Host) -> R<()> {
     let down = h.printer.in_shutdown_state;
     let r = rs(h);
-    if !r.running || r.on_file.is_none() || r.z_homed || !matches!(r.last_state.as_deref(), Some("printing" | "paused")) || r.paused.is_some() || down {
+    if !r.running || r.on_file.as_ref().is_none_or(refuses) || r.z_homed || !matches!(r.last_state.as_deref(), Some("printing" | "paused")) || r.paused.is_some() || down {
         return Ok(());
     }
     let z = position(h)[2];
@@ -1646,7 +1668,18 @@ fn ready(h: &mut Host) -> R<()> {
 // or Y with an E, as slicers write it
 #[optimize(size)]
 fn print_move(line: &str) -> Option<f64> {
-    let mut words = line.split(';').next().unwrap_or("").split_whitespace();
+    let code = line.split(';').next().unwrap_or("");
+    if !code.contains('E') {
+        return None;
+    }
+    let (e, xy) = spaced(code).filter(|m| m.0.is_some()).or_else(|| glued(code))?;
+    e.filter(|_| xy)
+}
+
+// (E, X or Y moves) of a line with a space before each word
+#[optimize(size)]
+fn spaced(code: &str) -> Option<(Option<f64>, bool)> {
+    let mut words = code.split(kiln_py::is_space).filter(|w| !w.is_empty());
     if !matches!(words.next(), Some("G1" | "G0" | "G2" | "G3")) {
         return None;
     }
@@ -1660,7 +1693,38 @@ fn print_move(line: &str) -> Option<f64> {
             _ => {}
         }
     }
-    e.filter(|_| xy)
+    Some((e, xy))
+}
+
+// GLUED: ... without (all its) spaces, "G1X10Y5E.3": Klipper reads it too
+#[optimize(size)]
+fn glued(code: &str) -> Option<(Option<f64>, bool)> {
+    let code = code.trim_matches(kiln_py::is_space);
+    if !matches!(code.get(..2), Some("G1" | "G0" | "G2" | "G3")) {
+        return None;
+    }
+    let (mut e, mut xy) = (None, false);
+    let mut rest = code[2..].trim_start_matches(kiln_py::is_space);
+    while let Some(c) = rest.chars().next() {
+        if !c.is_ascii_uppercase() {
+            return None;
+        }
+        let word = &rest[1..];
+        let len = word.find(|c: char| c.is_ascii_uppercase() || kiln_py::is_space(c)).unwrap_or(word.len());
+        let digits = word[..len].strip_prefix(['-', '+']).unwrap_or(&word[..len]);
+        // (digits with one point at most: no exponent, no "_")
+        if !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
+        let v = kiln_py::parse_float(&word[..len]).ok()?;
+        match c {
+            'E' => e = Some(v),
+            'X' | 'Y' => xy = true,
+            _ => {}
+        }
+        rest = word[len..].trim_start_matches(kiln_py::is_space);
+    }
+    Some((e, xy))
 }
 
 /// _watch_lines, after a line of the file has run: a move of Z itself has
@@ -1691,8 +1755,11 @@ pub fn before_line(h: &mut Host, line: &str) {
         log::error(&e.text());
         return;
     }
-    let r = h.pkg_r.resume.as_ref().unwrap();
     let gz = h.mh.gm.last_position[2];
+    if moved_on(h, gz) {
+        outdate(h);
+    }
+    let r = h.pkg_r.resume.as_ref().unwrap();
     let tz = h.mh.th.commanded_pos[2];
     let (layer, saved_at) = (r.layer, r.saved_at);
     let new = layer.is_none_or(|l| (gz - l.0).abs() >= MIN_LAYER);
@@ -1710,7 +1777,7 @@ pub fn before_line(h: &mut Host, line: &str) {
     }
     let r = h.pkg_r.resume.as_ref().unwrap();
     let tool = layer.is_some() && line.starts_with(['T', 't']);
-    if same && !r.want && !has_z && r.leave.is_none() && !tool {
+    if same && !r.want && !has_z && r.leave.is_none() && r.reads && !tool {
         return;
     }
     let seen = match tool.then(|| tool_seen(h, line)) {
@@ -1764,6 +1831,46 @@ fn tool_seen(h: &mut Host, line: &str) -> R<bool> {
     Ok(true)
 }
 
+// Ad5xResume._e
+#[optimize(size)]
+fn raw_e(h: &Host) -> f64 {
+    let gm = &h.mh.gm;
+    gm.last_position[gm.axis_map.iter().find(|(a, _)| a == "E").map_or(3, |a| a.1)]
+}
+
+// Ad5xResume._moved_on: the file prints in lines that aren't understood
+// (macros) and has gone from the height of the state on file to gz: what is
+// printed since isn't known, and a resume there would go down into it
+#[optimize(size)]
+fn moved_on(h: &mut Host, gz: f64) -> bool {
+    let e = raw_e(h);
+    let r = rs(h);
+    if r.reads || !r.running || !r.first_e.is_some_and(|first| e > first + 0.01) {
+        return false;
+    }
+    r.on_file.as_ref().is_some_and(|st| !refuses(st) && off_by(st, gz).is_ok_and(|off| off >= MIN_LAYER))
+}
+
+// Ad5xResume._outdate: the state on file is refused for good, until the next
+// one
+#[optimize(size)]
+fn outdate(h: &mut Host) {
+    if let Some((_, _, number)) = rs(h).lifted.take() {
+        drop_one(h, number);
+    }
+    prepare(h, None);
+    let r = rs(h);
+    r.rise = None;
+    r.paused = None;
+    r.lifting = false;
+    r.blocked = OLD_PLACE.to_string();
+    if let Some(st) = r.on_file.take() {
+        let st = with_blocked(&st, OLD_PLACE);
+        r.on_file = Some(st.clone());
+        submit_state(h, st);
+    }
+}
+
 // Ad5xResume._changes: line is a tool change of the IFS to a slot that isn't
 // loaded
 #[optimize(size)]
@@ -1801,6 +1908,7 @@ fn line_seen(h: &mut Host, line: &str, z: (f64, f64), (new, same): (bool, bool),
         return Ok(());
     }
     let r = rs(h);
+    r.reads = true;
     r.line_z = Some(z.0);
     // It isn't on its way there yet, or (layer 1) it comes from wherever the
     // print's start or a command after it left it
@@ -1869,7 +1977,9 @@ fn take(h: &mut Host, now: f64, m: Mark) -> R<bool> {
     let Some(st) = snapshot(h, now)? else { return Ok(false) };
     let pos = h.vsd.as_ref().map(|v| v.file_position);
     let number = submit_held(h, st.clone());
+    let e = raw_e(h);
     let r = rs(h);
+    r.first_e.get_or_insert(e);
     r.last_pos = pos;
     r.saved_at = Some(now);
     r.want = false;
@@ -1895,6 +2005,8 @@ fn forget_taken(h: &mut Host) {
     r.lifting = false;
     r.want = false;
     r.ended_up = false;
+    r.reads = false;
+    r.first_e = None;
 }
 
 // Ad5xResume._release: the states whose moves are carried out: the newest
@@ -1939,6 +2051,17 @@ fn release(h: &mut Host, eventtime: f64) -> f64 {
             r.blocked.clear();
             r.lifting = false;
             release_held(h, number);
+        }
+        if !rs(h).looking {
+            // The print's first state: a lift can follow before _tick's next
+            // look (1 s, 10 s as a print starts) has lift_timer run
+            rs(h).last_state = Some(state);
+            look(h);
+        }
+        let gz = h.mh.gm.last_position[2];
+        if moved_on(h, gz) {
+            // (queued: the nozzle leaves in a moment)
+            outdate(h);
         }
     }
     let left = rs(h).taken.iter().filter_map(|t| t.2.get()).map(|m| m - print_time);
@@ -2022,9 +2145,15 @@ fn above(layer: Option<(f64, f64)>, st: &PyVal, gz: f64) -> R<bool> {
     if layer.is_some_and(|l| (gz - l.0).abs() >= MESH_STEP) {
         return Ok(true);
     }
+    Ok(off_by(st, gz)? >= MESH_STEP)
+}
+
+/// how far the G-code Z gz is from that of st
+#[optimize(size)]
+fn off_by(st: &PyVal, gz: f64) -> R<f64> {
     let z = num(idx(getk(st, "gcode_position")?, 2)?, "-")?;
     let origin = num(idx(getk(st, "homing_origin")?, 2)?, "-")?;
-    Ok((gz - z - origin).abs() >= MESH_STEP)
+    Ok((gz - z - origin).abs())
 }
 
 // Ad5xResume._hold: as soon as Z leaves gz the file refuses, then st
@@ -2068,6 +2197,11 @@ fn watch_up(h: &mut Host, eventtime: f64) -> f64 {
     let Some(st) = r.on_file.clone() else { return again };
     if !r.lifting {
         offer(h, st.clone());
+    }
+    let busy = h.pkg_i.ifs.as_ref().is_some_and(|i| i.busy);
+    if !busy && h.vsd.as_ref().is_some_and(|v| v.cmd_from_sd) && moved_on(h, gz) {
+        // (a macro of the file: a lift, a layer?)
+        return again;
     }
     let r = rs(h);
     if up && let Some(t) = r.taken.last() {
@@ -2149,7 +2283,7 @@ fn watch_lift(h: &mut Host, eventtime: f64) -> R<()> {
     let r = rs(h);
     let lifted = r.lifted.is_some();
     let up = !down && r.layer.is_some_and(|l| (gz - l.0).abs() >= MESH_STEP);
-    if !up || !r.taken.is_empty() || !r.running || r.lifting || lifted && (z - file_z(h)?).abs() < Z_SAME {
+    if !up || !r.taken.is_empty() || !r.running || r.lifting || r.on_file.as_ref().is_some_and(refuses) || lifted && (z - file_z(h)?).abs() < Z_SAME {
         rs(h).stays_up = None;
         return Ok(());
     }
@@ -2366,6 +2500,7 @@ fn watch_pause(h: &mut Host, eventtime: f64) -> R<()> {
     if r.z_homed
         || down
         || !r.taken.is_empty()
+        || r.on_file.as_ref().is_some_and(refuses)
         || paused && !step && (!r.blocked.is_empty() && !r.ifs_moved || r.lifted.is_some())
         || h.gcode_mutex.test() && !busy
     {
@@ -2640,7 +2775,7 @@ fn check(h: &mut Host, eventtime: f64) -> R<()> {
         // Not while a new print starts and the file is an older one's
         if let Some(st) = rs(h).paused.take() {
             pause_over(h, st)?;
-        } else if !rs(h).blocked.is_empty() {
+        } else if !rs(h).blocked.is_empty() && !rs(h).on_file.as_ref().is_some_and(refuses) {
             // A pause's lift, undone by its RESUME
             let mut st = rs(h).on_file.clone();
             if let Some((_, layer, number)) = rs(h).lifted.take() {
@@ -3040,6 +3175,13 @@ pub fn resume_script(h: &mut Host, st: &PyVal, sd_path: &str) -> R<Vec<String>> 
     let rel = relpath(as_str(getk(st, "file")?)?, sd_path);
     // (M23 only finds files at the top of the gcodes folder)
     out.push(format!("_KILN_RESUME_SELECT FILE=\"{rel}\""));
+    let none = PyVal::None;
+    if let PyVal::List(l) = get_or(st, "layer", &none)?
+        && let [total, current] = &l[..]
+    {
+        // (opening the file cleared it; only a home_all printer saves it)
+        out.push(format!("SET_PRINT_STATS_INFO TOTAL_LAYER={} CURRENT_LAYER={}", pct_d(total)?, pct_d(current)?));
+    }
     out.push(format!("M26 S{}", pct_d(getk(st, "position")?)?));
     // A PAUSE sent while nothing printed, or a runout's in the heating above
     // (it sends its own before it waits for this script): with the pause
@@ -3373,7 +3515,13 @@ fn cmd_resume(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     r.xy_base = None;
     r.running = true;
     r.left_out = item(&st, "left_out").filter(|l| !matches!(l, PyVal::None)).cloned();
-    r.map_due = Some(st);
+    r.map_due = Some(st.clone());
+    if saved_map(h, &st).is_some() {
+        // Slots picked for the next print (IFS_MAP_TOOL) are not for this
+        // one: its own map counts. Now, as the IFS module takes them over at
+        // the next look at its status once the print has started
+        super::ifs::state::ifs(h).picks.clear();
+    }
     z_here(h, Z_MOVED_PRINT);
     rs(h).z_offsets = z_offset(h);
     let st = rs(h).on_file.clone().unwrap();
@@ -3388,9 +3536,11 @@ fn cmd_resume(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     // be in a moment
     let gz = h.mh.gm.last_position[2];
     let tz = h.mh.th.commanded_pos[2];
+    let e = raw_e(h);
     let r = rs(h);
     r.line_z = Some(gz);
     r.layer = Some((gz, tz));
+    r.first_e = Some(e);
     offer(h, st);
     // The SD reader has the print started in a moment, but this command holds
     // the G-code lock: no line of the file and no other command runs before
@@ -3704,6 +3854,8 @@ mod tests {
             (with(&[("gcode_position", "[100.0, 100.0, 3.2, 77.0, 412.5]"), ("axis_map", am5)]), 4),
             (good.clone(), 3),
             (with(&[("axis_map", "null")]), 3),
+            (with(&[("layer", "[40, 0]"), ("top_z", "7.2")]), 3),
+            (with(&[("layer", "null"), ("top_z", "null")]), 3),
             (with(&[("axis_map", r#"{"X": 0, "Y": 1, "Z": 2, "E": 3}"#)]), 3),
         ] {
             assert_eq!(check_state(&st).unwrap(), None, "{st:?}");
@@ -3715,6 +3867,13 @@ mod tests {
             (vec![("axis_map", r#"{"X": 0, "Y": 1, "Z": 2, "E": 4}"#)], "no gcode_position E"),
             (vec![("axis_map", r#""XYZE""#)], "bad axis_map"),
             (vec![("gcode_position", r#"[1.0, 2.0, 3.0, 4.0, "e"]"#), ("axis_map", am5)], "no gcode_position E"),
+            (vec![("layer", "[3]")], "bad layer"),
+            (vec![("layer", "[3, -1]")], "bad layer"),
+            (vec![("layer", "[3, true]")], "bad layer"),
+            (vec![("layer", "[3, 2.0]")], "bad layer"),
+            (vec![("layer", "false")], "bad layer"),
+            (vec![("top_z", r#""7""#)], "bad top_z"),
+            (vec![("top_z", "true")], "bad top_z"),
         ] {
             assert_eq!(check_state(&with(&kv)).unwrap().as_deref(), Some(why), "{kv:?}");
         }
@@ -4196,7 +4355,24 @@ mod tests {
             ("G1 E5 F300", None),
             ("G1 X1 Y2", None),
             ("G1 X1 Yellow E1", None),
-            ("G1X1E1", None),
+            ("G1X1E1", Some(1.)),
+            ("G1X10Y5E1", Some(1.)),
+            ("G1 X1Y2E3 ; E4", Some(3.)),
+            ("G1 X1 Y2E3", Some(3.)),
+            ("G3X-1.5Y.5I1J0E-.2", Some(-0.2)),
+            ("G1X1Y2", None),
+            ("G1X1YellowE1", None),
+            ("G1X1E", None),
+            ("G1E1", None),
+            ("G1X1.2.3E1", None),
+            ("G10X1E1", None),
+            ("g1x1e1", None),
+            ("\x1cG3X-1.5Y.5I1J0E-.2\x1f", Some(-0.2)),
+            ("G1X1 E2. E+3", Some(3.)),
+            ("G1X1E1e1", None),
+            ("G1X1E.", None),
+            ("G1X E1", None),
+            ("G1 X1_0E1", None),
             ("G10 X1 E1", None),
             ("g1 X1 E1", None),
             ("; G1 X1 E1", None),

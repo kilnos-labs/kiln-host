@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use kiln_motion::py::{max2, min2};
 use kiln_serial::log;
 
-use super::model::{self, IfsError, MCU_FEED_STEP_TIME, STATE_READY, UNIT_CHANNELS, WHEEL_REPORT, WHEEL_STEP, WHEEL_STILL};
+use super::model::{self, Fast, IfsError, MCU_FEED_STEP_TIME, MCU_WATCH_STEP, STATE_READY, UNIT_CHANNELS, WHEEL_REPORT, WHEEL_STEP, WHEEL_STILL};
 use super::prim::{self, fmt, run, OpError};
 use super::state::{self, ifs};
 use super::Backend;
@@ -165,10 +165,10 @@ impl Backend for McuBackend {
     // IFS._feed_until_head, MCU branch: last_feed the mm fed when the
     // sensor saw it (the moves still queued then run on), else the mm fed
     #[optimize(size)]
-    fn feed_until_head(&self, h: &mut Host, _chan: i64, length: f64, speed: f64, what: &str, _start: f64) -> Result<bool, OpError> {
-        let timeout = ifs(h).cfg.load_timeout;
+    fn feed_until_head(&self, h: &mut Host, _chan: i64, length: f64, speed: f64, what: &str, _start: f64, fast: bool) -> Result<bool, OpError> {
+        let timeout = ifs(h).load_limit();
         ifs(h).load_fed = true;
-        let (moved, reached) = mcu_feed(h, length, speed, Stop::HeadPresent, what, timeout, false)?;
+        let (moved, reached) = mcu_feed(h, length, speed, Stop::HeadPresent, what, timeout, false, fast.then_some(MCU_WATCH_STEP))?;
         let s = ifs(h);
         s.last_feed = if reached { s.mcu_stop_at.unwrap_or(moved) } else { moved };
         Ok(reached)
@@ -179,7 +179,7 @@ impl Backend for McuBackend {
     #[optimize(size)]
     fn retract_until_clear(&self, h: &mut Host, _chan: i64, length: f64, speed: f64, what: &str, extrude: bool, must_clear: bool, _start: f64) -> Result<Option<f64>, OpError> {
         let timeout = ifs(h).cfg.unload_timeout;
-        let (moved, clear) = mcu_feed(h, -length, speed, Stop::HeadClear, what, timeout, extrude)?;
+        let (moved, clear) = mcu_feed(h, -length, speed, Stop::HeadClear, what, timeout, extrude, None)?;
         if !clear && prim::head_has_filament(h)? == Some(true) {
             if !must_clear {
                 return Ok(None);
@@ -190,23 +190,25 @@ impl Backend for McuBackend {
         Ok(Some(if clear { s.mcu_stop_at.unwrap_or(moved) } else { moved }))
     }
 
-    // IFS._load, MCU branch: the tuned fast part, then short moves until
+    // IFS._load, MCU branch: the first try's fast part (load_plan), then short moves until
     // the toolhead sensor; a failed attempt backs off backoff_length
     #[optimize(size)]
-    fn load(&self, h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
-        let retries = ifs(h).cfg.load_retries;
+    fn load(&self, h: &mut Host, chan: i64, length: f64, speed: f64, mut fast: Option<Fast>, mut left: f64) -> Result<(), OpError> {
+        let retries = prim::load_retries(h, fast);
         let mut attempt = 0;
         while attempt <= retries {
             prim::track(h, Some("feeding"), Some("loading"), Some(chan));
             let r = (|| -> Result<(), OpError> {
-                if prim::fast_load(h, chan)? {
+                if let Some(f) = fast
+                    && prim::fast_load(h, chan, length, f)?
+                {
                     return Ok(());
                 }
-                if !prim::feed_until_head(h, chan, length, speed, &format!("load channel {chan}"))? {
+                if !prim::feed_until_head(h, chan, left, speed, &format!("load channel {chan}"), false)? {
                     // Nothing else stops the feeder (no stall detection on
                     // it): a strand the sensor never sees runs the full
                     // length
-                    return Err(IfsError::new(format!("load channel {chan}: no filament at the toolhead after {} mm (length limit)", fmt(length)), true).into());
+                    return Err(prim::length_limit(chan, length));
                 }
                 Ok(())
             })();
@@ -216,7 +218,8 @@ impl Backend for McuBackend {
                     if attempt >= retries {
                         return Err(e);
                     }
-                    super::stock::note_load_retry(h, chan, &e.ifs().unwrap().msg, attempt);
+                    super::stock::note_load_retry(h, chan, &e.ifs().unwrap().msg, attempt, retries, fast.take().map(|_| speed));
+                    left = length;
                     let (b, u) = {
                         let c = &ifs(h).cfg;
                         (c.backoff_length, c.unload_speed)
@@ -312,11 +315,15 @@ fn estimated_print_time(h: &Host, eventtime: f64) -> f64 {
 // until STOP() is true: short moves, the next queued while one runs (a
 // manual_stepper move can't be cut short). Returns (mm moved, stopped);
 // self.mcu_stop_at the mm moved when STOP() was seen. EXTRUDE: the
-// extruder moves with it
+// extruder moves with it. MAX_STEP: the most mm of one move
+#[allow(clippy::too_many_arguments)]
 #[optimize(size)]
-pub fn mcu_feed(h: &mut Host, length: f64, speed: f64, stop: Stop, what: &str, timeout: f64, extrude: bool) -> Result<(f64, bool), OpError> {
+pub fn mcu_feed(h: &mut Host, length: f64, speed: f64, stop: Stop, what: &str, timeout: f64, extrude: bool, max_step: Option<f64>) -> Result<(f64, bool), OpError> {
     let speed_mms = max2(1.0, speed / 60.);
-    let step = max2(1., speed_mms * MCU_FEED_STEP_TIME);
+    let mut step = max2(1., speed_mms * MCU_FEED_STEP_TIME);
+    if let Some(m) = max_step {
+        step = min2(step, m);
+    }
     let sign = if length < 0. { -1. } else { 1. };
     let total = length.abs();
     let end = h.monotonic() + timeout;
@@ -489,7 +496,7 @@ pub fn check_pulled(h: &mut Host, chan: i64, tube: f64, tube_speed: f64, what: &
 // the disabled driver). Returns the mm moved
 #[optimize(size)]
 pub fn mcu_move(h: &mut Host, length: f64, speed: f64, what: &str, timeout: f64, extrude: bool) -> Result<f64, OpError> {
-    match mcu_feed(h, length, speed, Stop::Never, what, timeout, extrude) {
+    match mcu_feed(h, length, speed, Stop::Never, what, timeout, extrude, None) {
         Ok((moved, _)) => Ok(moved),
         Err(e) if e.ifs().is_some() && !e.not_ported() => {
             let feeder = ifs(h).cfg.feeder_name.clone();

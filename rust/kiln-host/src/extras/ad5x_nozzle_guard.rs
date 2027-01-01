@@ -5,7 +5,8 @@
 //! 3633036a, plugin 1.1.0: PRINT_THRESHOLD=, arming while paused or as the
 //! SD reader starts, the peak per file; Kiln master 624195f3, plugin
 //! 1.2.0: TIME=, the trip time saved as readings in a row, status rate
-//! and time): pause the print when
+//! and time; plugin 1.2.1: watching again after a homing that failed):
+//! pause the print when
 //! the bed feels a push. Native in kiln-host (decision D5): kiln-config's
 //! kiln_plugins loader maps the plugin's module here
 //! (Registry::override_plugin). Stage 7 package W2.
@@ -162,6 +163,15 @@ pub fn load_config(p: &mut Printer, config: &ConfigWrapper) -> kiln_config::Resu
             Ok(())
         });
     }
+    load::on(p, "stepper_enable:motor_off", |h, _| {
+        // NozzleGuard._motors_off: a G28 that fails sends no end event, but
+        // the motors are switched off after it
+        if g(h).homing != 0 {
+            g(h).homing = 0;
+            homing_end(h);
+        }
+        Ok(())
+    });
     // A file loaded for printing: the last print's own limit and its
     // largest push go
     load::on(p, "virtual_sdcard:reset_file", |h, _| {
@@ -380,6 +390,8 @@ fn arm(h: &mut Host, state: &str) {
     let now = h.monotonic();
     let gd = g(h);
     gd.armed = true;
+    // Homing runs in a command, as this does: none is under way
+    gd.homing = 0;
     gd.pausing = false;
     gd.count = 0;
     // Paused: watching starts once the print resumes (the baseline is

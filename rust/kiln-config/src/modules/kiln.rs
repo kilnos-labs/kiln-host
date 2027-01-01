@@ -178,6 +178,10 @@ fn ad5x_resume_load_config(p: &mut Printer, config: &ConfigWrapper) -> Result<Ob
     let interval = config.getfloat("interval").d(10.).minval(1.).val()?;
     let lift = config.getfloat("lift").d(5.).minval(0.).val()?;
     let prime = config.getfloat("prime").d(3.).minval(0.).val()?;
+    if config.getboolean("home_all").d(false).b()? {
+        // a delta's resume: every axis homed, never the AD5X's
+        return Err(Error::not_ported("home_all: True"));
+    }
     for cmd in ["RESUME_INTERRUPTED", "CLEAR_INTERRUPTED", "_KILN_RESUME_SELECT", "_KILN_RESUME_MESH", "_KILN_RESUME_Y_BACKOFF", "_KILN_RESUME_Z", "_KILN_Z_STEP_SET"] {
         p.register_command(cmd)?;
     }

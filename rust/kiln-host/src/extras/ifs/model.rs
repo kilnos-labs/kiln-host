@@ -70,6 +70,9 @@ pub const PRINT_END_STATES: [&str; 4] = ["complete", "cancelled", "error", "stan
 pub const PRIME_AT_PRINT_MARGIN: f64 = 5.;
 pub const RECONNECT_INTERVAL: f64 = 10.;
 pub const MCU_FEED_STEP_TIME: f64 = 0.5;
+/// ifs.MCU_WATCH_STEP: the most mm of a feeder move in a feed above load_speed
+/// that only the sensor ends (about 32 mm past it at 3000, 26 at stock's 1200)
+pub const MCU_WATCH_STEP: f64 = 10.;
 /// ifs.WHEEL_TURNS, WHEEL_STILL (raw counts), WHEEL_REPORT (s), WHEEL_STEP
 /// (mm): a slot's magnet wheel in an unload (mcu.rs check_pulled)
 pub const WHEEL_TURNS: f64 = 600.;
@@ -122,6 +125,53 @@ const PURGE_MIN_PIECE: f64 = 15.;
 
 pub const TUNE_VARS: [&str; 4] = ["ifs_speed", "ifs_unload_dist", "ifs_tube_unload", "ifs_flush"];
 
+/// A part of the strand's way whose speed the user sets (IFS_SPEED), in
+/// ifs.SPEED_LIMITS' order
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Tube,
+    Nozzle,
+    Unload,
+}
+
+/// ifs.SPEED_LIMITS: (the part, its IFS_SPEED parameter, set_speed_var,
+/// lowest, highest), mm/min
+pub const SPEED_LIMITS: [(Part, &str, &str, f64, f64); 3] = [
+    (Part::Tube, "TUBE", "ifs_set_speed_tube", 600., 3000.),
+    (Part::Nozzle, "NOZZLE", "ifs_set_speed_nozzle", 150., 600.),
+    (Part::Unload, "UNLOAD", "ifs_set_speed_unload", 300., 1200.),
+];
+
+/// The [ifs] speeds IFS._speed falls back to
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpeedOption {
+    Load,
+    Unload,
+    Retract,
+    Push,
+    Prefeed,
+    Eject,
+}
+
+impl SpeedOption {
+    /// ifs.SPEED_STANDARD: the option's stock value
+    #[optimize(size)]
+    pub fn standard(self) -> f64 {
+        match self {
+            SpeedOption::Unload => 600.,
+            SpeedOption::Push => 300.,
+            _ => 1200.,
+        }
+    }
+}
+
+/// ifs.SET_BY_USER
+pub const SET_BY_USER: &str = "set by you";
+
+/// A load's first part (IFS._load_plan): mm/min, and its mm (None: all the
+/// way to the toolhead sensor)
+pub type Fast = (f64, Option<f64>);
+
 // ifs.load_dist_var: the save variable of a channel's tuned load distance
 #[optimize(size)]
 pub fn load_dist_var(chan: i64) -> String {
@@ -140,17 +190,19 @@ pub struct IfsError {
     pub msg: String,
     pub fault: bool,
     pub not_ported: bool,
+    /// IfsTimeout: the IFS was still at it when the time was up
+    pub timeout: bool,
 }
 
 impl IfsError {
     #[optimize(size)]
     pub fn new(msg: impl Into<String>, fault: bool) -> IfsError {
-        IfsError { msg: msg.into(), fault, not_ported: false }
+        IfsError { msg: msg.into(), fault, not_ported: false, timeout: false }
     }
     /// kiln-host doesn't run this part yet: "kiln-host: WHAT is not ported yet"
     #[optimize(size)]
     pub fn not_ported(what: &str) -> IfsError {
-        IfsError { msg: format!("kiln-host: {what} is not ported yet"), fault: false, not_ported: true }
+        IfsError { msg: format!("kiln-host: {what} is not ported yet"), fault: false, not_ported: true, timeout: false }
     }
 }
 

@@ -181,7 +181,7 @@ fn find_head_slot(h: &mut Host, chans: &[i64]) -> Result<i64, OpError> {
             // leaves it in the tube above it
             ifs(h).find_strand = Some(chan);
             prim::track(h, Some("feeding"), Some("loading"), Some(chan));
-            if !prim::feed_until_head(h, chan, length + 10., us, &what)? {
+            if !prim::feed_until_head(h, chan, length + 10., us, &what, false)? {
                 ifs(h).find_result = "error".into();
                 return Err(IfsError::new(
                     format!(

@@ -1,5 +1,6 @@
-//! klipper/extras/ifs.py's "nobody purges" warning at a print's start
-//! (Kiln a1a360e1): purge mode 2 leaves the purge of a colour change to the
+//! klipper/extras/ifs.py's line about the purge at a print's start: who
+//! purges at its colour changes (Kiln 34d11663), or the "nobody purges"
+//! warning (Kiln a1a360e1): purge mode 2 leaves the purge of a colour change to the
 //! slicer, and the slicer settings in the file (`Slicer`, read with the
 //! filaments, file_scan.rs) show a change G-code that flushes nothing and
 //! no prime tower that does. slicer_lines, code_flushes and file_purge_mode
@@ -323,18 +324,67 @@ impl Host {
         gcode.contains("IFS_SWAP") && !gcode.contains("PURGE=")
     }
 
-    // IFS._warn_no_flush: a message only, at a print's start
+    // IFS._warn_no_flush, else IFS._say_who_purges: one message at a
+    // print's start. T0 not Kiln's own: neither
     #[optimize(size)]
-    pub(super) fn ifs_warn_no_flush(&mut self) {
-        let Some(name) = ifs(self).cfg.purge_mode_variable.clone().filter(|v| !v.is_empty()) else { return };
+    pub(super) fn ifs_say_purge(&mut self) {
+        let name = ifs(self).cfg.purge_mode_variable.clone().filter(|v| !v.is_empty());
         let (_, _, used, slicer) = self.ifs_file_filaments();
         let (saved, tools) = (purge_mode(self), ifs(self).tools());
-        if let Some(text) = no_flush_text(&slicer, &used, tools, &name, saved)
+        if let Some(text) = start_text(&slicer, &used, tools, name.as_deref(), saved)
             && self.ifs_tools_purge_here()
         {
             self.respond_info(&text, true);
         }
     }
+}
+
+/// The print start's line: the warning, else who purges
+#[optimize(size)]
+fn start_text(slicer: &Slicer, used: &[String], tools: std::ops::Range<usize>, name: Option<&str>, saved: Option<i64>) -> Option<String> {
+    name.and_then(|n| no_flush_text(slicer, used, tools.clone(), n, saved))
+        .or_else(|| who_purges_text(slicer, used, tools, name, saved))
+}
+
+// IFS._colour_changes: the print's colour changes in words, None without
+// one or when the file doesn't tell
+#[optimize(size)]
+fn colour_changes(slicer: &Slicer, used: &[String], tools: std::ops::Range<usize>) -> Option<String> {
+    let Some(n) = CHANGE_COUNT_KEYS.iter().filter_map(|k| slicer.get(k)).find(|v| digits(v)) else {
+        // Only the tools the line names: one filament, no change
+        let named = used_tools(used, tools).into_iter().filter(|&t| t < used.len()).count();
+        return (named >= 2).then(|| "the colour changes".to_string());
+    };
+    match n.trim_start_matches('0') {
+        "" => None,
+        "1" => Some(format!("the {n} colour change")),
+        _ => Some(format!("the {n} colour changes")),
+    }
+}
+
+/// `[0-9]+`
+#[optimize(size)]
+fn digits(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())
+}
+
+// IFS._say_who_purges's decision: the text, None with no change in the file
+// and when it isn't known
+#[optimize(size)]
+fn who_purges_text(slicer: &Slicer, used: &[String], tools: std::ops::Range<usize>, name: Option<&str>, saved: Option<i64>) -> Option<String> {
+    colour_changes(slicer, used, tools)?;
+    if let Some(name) = name {
+        let mode = match file_purge_mode(slicer, name)?.as_str() {
+            "" => saved,
+            // (past i64: not 0 or 2)
+            v if digits(v) => v.parse().ok(),
+            _ => return None,
+        };
+        if let Some(m @ (0 | 2)) = mode {
+            return Some(format!("IFS: colour changes in this print: the purge is left to the slicer, the printer does none ({name} is {m})"));
+        }
+    }
+    Some("IFS: colour changes in this print: the printer purges at the purge box".to_string())
 }
 
 // IFS._warn_no_flush's decision (saved: the purge mode saved now): the
@@ -359,21 +409,7 @@ fn no_flush_text(slicer: &Slicer, used: &[String], tools: std::ops::Range<usize>
     if code_flushes(&lines) != Some(false) {
         return None;
     }
-    let digits = |v: &&str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
-    let many = match CHANGE_COUNT_KEYS.iter().filter_map(|k| slicer.get(k)).find(digits) {
-        None => {
-            // Only the tools the line names: one filament, no change
-            if used_tools(used, tools).into_iter().filter(|&t| t < used.len()).count() < 2 {
-                return None;
-            }
-            "the colour changes".to_string()
-        }
-        Some(n) => match n.trim_start_matches('0') {
-            "" => return None,
-            "1" => format!("the {n} colour change"),
-            _ => format!("the {n} colour changes"),
-        },
-    };
+    let many = colour_changes(slicer, used, tools)?;
     let how = if in_file { "in the slicer's start G-code".to_string() } else { format!("(SAVE_VARIABLE VARIABLE={name} VALUE=1)") };
     Some(format!(
         "IFS: warning: nobody purges at {many} of this print: {name} is 2 (the slicer flushes at the purge box), but the file's filament change G-code has no flush. Set {name} to 1 {how}, so the printer purges at the box."
@@ -451,5 +487,52 @@ mod tests {
         }
         assert_eq!(case(&[], &[code], &["100.0", "0.0"], Some(2)), None);
         assert_eq!(case(&[], &[code], &[], Some(2)), None);
+    }
+
+    // test_ifs.py 18b4: the start's line, the warning or who purges
+    #[test]
+    #[optimize(size)]
+    fn who_purges_texts() {
+        const NAME: Option<&str> = Some("use_trash_on_print");
+        let case = |saves: &str, keys: &[(&str, &str)], used: &[&str], name: Option<&str>, saved: Option<i64>| {
+            let mut s = Slicer { saves: vec![saves.to_string()], ..Default::default() };
+            for (k, v) in keys {
+                assert!(s.set(k, v), "{k}");
+            }
+            let used: Vec<String> = used.iter().map(|u| u.to_string()).collect();
+            start_text(&s, &used, 0..4, name, saved).unwrap_or_default()
+        };
+        let (code, count, two) = (("change_filament_gcode", "T[next_extruder]"), ("total filament change", "12"), &["100.0", "50.0"][..]);
+        let flush = ("change_filament_gcode", "_GOTO_TRASH\\nG1 E50");
+        let here = "IFS: colour changes in this print: the printer purges at the purge box";
+        let slicer = |m: i64| format!("IFS: colour changes in this print: the purge is left to the slicer, the printer does none (use_trash_on_print is {m})");
+        let save = |v: &str| format!("SAVE_VARIABLE VARIABLE=use_trash_on_print VALUE={v}");
+        // The saved mode: 1, none, another number; no variable at all
+        for saved in [Some(1), None, Some(7), Some(-2)] {
+            assert_eq!(case("", &[code, count], two, NAME, saved), here, "{saved:?}");
+        }
+        for saved in [Some(2), Some(0), None] {
+            assert_eq!(case("", &[code, count], two, None, saved), here);
+            assert_eq!(case("", &[code], two, None, saved), here);
+        }
+        assert_eq!(case("", &[count], two, NAME, Some(1)), here);
+        assert_eq!(case("", &[code, count], two, NAME, Some(0)), slicer(0));
+        assert_eq!(case("", &[flush, count], two, NAME, Some(2)), slicer(2));
+        assert_eq!(case("", &[code, count, ("enable_prime_tower", "1")], two, NAME, Some(2)), slicer(2));
+        assert_eq!(case("", &[count], two, NAME, Some(2)), slicer(2));
+        // What the file sets wins, as int() reads it
+        assert_eq!(case(&save("1"), &[code, count], two, NAME, Some(2)), here);
+        assert_eq!(case(&save("99999999999999999999"), &[code, count], two, NAME, Some(2)), here);
+        assert_eq!(case(&save("0"), &[code, count], two, NAME, Some(1)), slicer(0));
+        assert_eq!(case(&save("02"), &[code, count], two, NAME, Some(1)), slicer(2));
+        for unclear in ["[mode]", "-1", "1.0", "x"] {
+            assert_eq!(case(&save(unclear), &[code, count], two, NAME, Some(1)), "", "{unclear}");
+        }
+        // No change, or the file doesn't tell
+        assert_eq!(case("", &[code, ("total filament change", "0")], two, NAME, Some(1)), "");
+        assert_eq!(case("", &[code], &["100.0", "0.0"], NAME, Some(1)), "");
+        assert_eq!(case("", &[code], &[], NAME, Some(1)), "");
+        // Nobody purges: the warning alone
+        assert!(case("", &[code, count], two, NAME, Some(2)).starts_with("IFS: warning: nobody purges at the 12 colour changes"));
     }
 }

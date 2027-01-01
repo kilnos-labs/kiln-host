@@ -55,7 +55,9 @@ use kiln_config::printer::{Object, Printer};
 use kiln_motion::gcode::{Check, GCodeCommand, Num};
 use kiln_serial::log;
 
-use self::model::{IfsError, LED_GREEN, LED_INTERVAL, LED_RED, MAP_MODES, MAX_CHANNELS, RECONNECT_INTERVAL, REFILL_MATCHES, TUNE_VARS, UNIT_CHANNELS};
+use self::model::{
+    Fast, IfsError, LED_GREEN, LED_INTERVAL, LED_RED, MAP_MODES, MAX_CHANNELS, Part, RECONNECT_INTERVAL, REFILL_MATCHES, SPEED_LIMITS, TUNE_VARS, UNIT_CHANNELS,
+};
 use self::state::ifs;
 use crate::extras::kiln_materials;
 use crate::gcode::{cerr, CResult};
@@ -64,10 +66,11 @@ use crate::printer::Host;
 use crate::pyval::PyVal;
 
 /// The commands package I0 ports (the others stay "not ported yet")
-pub const PORTED: [&str; 18] = [
+pub const PORTED: [&str; 19] = [
     "IFS_SEND", "IFS_STATUS", "IFS_SET_CURRENT", "IFS_MAP_TOOL", "IFS_SET_CHANNEL", "IFS_SET_COLOR", "IFS_SET_MATERIAL",
     "IFS_MATERIALS", "IFS_TUNE_RESET", "IFS_SET_FLUSH", "IFS_AUTO_REFILL", "IFS_RUNOUT", "IFS_MAP_MODE", "IFS_LED",
     "_IFS_HEAT_GUARD", "_IFS_RESUME_CHECK", "_IFS_FIRST_LOADED", "IFS_FILE_FIRST_TOOL",
+    "IFS_SPEED",
 ];
 
 /// The link to the IFS board: what differs between the IFS on Klipper
@@ -124,9 +127,10 @@ pub trait Backend {
         Err(prim::serial_np())
     }
     /// IFS._feed_until_head after its _track, start and last_feed = 0
+    #[allow(clippy::too_many_arguments)]
     #[optimize(size)]
-    fn feed_until_head(&self, h: &mut Host, chan: i64, length: f64, speed: f64, what: &str, start: f64) -> Result<bool, OpError> {
-        let _ = (h, chan, length, speed, what, start);
+    fn feed_until_head(&self, h: &mut Host, chan: i64, length: f64, speed: f64, what: &str, start: f64, fast: bool) -> Result<bool, OpError> {
+        let _ = (h, chan, length, speed, what, start, fast);
         Err(prim::serial_np())
     }
     /// IFS._retract_until_clear after its _track and start
@@ -138,8 +142,8 @@ pub trait Backend {
     }
     /// IFS._load after the toolhead check: the attempts
     #[optimize(size)]
-    fn load(&self, h: &mut Host, chan: i64, length: f64, speed: f64) -> Result<(), OpError> {
-        let _ = (h, chan, length, speed);
+    fn load(&self, h: &mut Host, chan: i64, length: f64, speed: f64, fast: Option<Fast>, left: f64) -> Result<(), OpError> {
+        let _ = (h, chan, length, speed, fast, left);
         Err(prim::serial_np())
     }
     /// IFS._push after its _track (length and speed resolved)
@@ -779,6 +783,7 @@ pub fn command(h: &mut Host, name: &str, gcmd: &mut GCodeCommand) -> Option<CRes
         "IFS_MAP_MODE" => cmd_map_mode(h, gcmd),
         "IFS_SET_FLUSH" => cmd_set_flush(h, gcmd),
         "IFS_TUNE_RESET" => cmd_tune_reset(h),
+        "IFS_SPEED" => cmd_speed(h, gcmd),
         "_IFS_HEAT_GUARD" => run::cmd_heat_guard(h, gcmd),
         "_IFS_RESUME_CHECK" => run::cmd_resume_check(h, gcmd),
         "_IFS_FIRST_LOADED" => ops::cmd_first_loaded(h, gcmd),
@@ -1013,6 +1018,8 @@ fn cmd_map_tool(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     }
     if gcmd.get_int("RESET", Some(Some(0)), Check::NONE)?.unwrap() != 0 {
         let s = ifs(h);
+        s.picks.clear();
+        s.print_picks.clear();
         s.tool_map = s.channels().collect();
         let n = s.count;
         h.respond_info(&format!("IFS: tool map reset (T0-T{} -> slots 1-{n})", n - 1), true);
@@ -1021,21 +1028,43 @@ fn cmd_map_tool(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
     let count = ifs(h).count;
     let tool = gcmd.get_int("TOOL", None, int_check(0, count as i128 - 1))?.unwrap() as usize;
     let slot = get_channel(h, gcmd, "SLOT")?;
-    if slot == tool as i64 + 1 {
-        // a tool's own slot is the reset map: no filament check (Kiln
-        // 06adefcb)
-        ifs(h).tool_map[tool] = slot;
-        h.respond_info(&format!("IFS: T{tool} -> slot {slot}"), true);
+    // The screen's marks: AUTO=1 its own colour match, RESTORE=1 the map from
+    // before a print (or a start that failed) put back: not the user's pick
+    let auto = gcmd.get_int("AUTO", Some(Some(0)), int_check(0, 1))?.unwrap() != 0;
+    let restore = gcmd.get_int("RESTORE", Some(Some(0)), int_check(0, 1))?.unwrap() != 0;
+    let in_print = h.ifs_print_holds_printer();
+    let s = ifs(h);
+    if restore && in_print {
+        // Late: the map is the running print's now
+        let now = s.tool_map[tool];
+        h.respond_info(&format!("IFS: T{tool} stays on slot {now}, a print runs"), true);
         return Ok(());
     }
-    let s = ifs(h);
-    if s.st("silk_state").is_none() {
-        return Err(cerr(format!("IFS_MAP_TOOL: no IFS reading yet, can't check slot {slot} for filament")));
+    if let (true, false, Some(&now)) = (auto, in_print, s.picks.get(&tool)) {
+        h.respond_info(&format!("IFS: T{tool} stays on slot {now}, picked for the next print"), true);
+        return Ok(());
     }
-    if !s.present().contains(&slot) {
-        return Err(cerr(format!("IFS_MAP_TOOL: slot {slot} has no filament")));
+    // a tool's own slot is the reset map: no filament check (Kiln 06adefcb)
+    if slot != tool as i64 + 1 {
+        if s.st("silk_state").is_none() {
+            return Err(cerr(format!("IFS_MAP_TOOL: no IFS reading yet, can't check slot {slot} for filament")));
+        }
+        if !s.present().contains(&slot) {
+            return Err(cerr(format!("IFS_MAP_TOOL: slot {slot} has no filament")));
+        }
     }
     s.tool_map[tool] = slot;
+    if in_print {
+        // The file's line wins over the pick, also if START_PRINT matches
+        // the colours after it
+        if let Some(c) = s.print_picks.get_mut(&tool) {
+            *c = slot;
+        }
+    } else if restore {
+        s.picks.remove(&tool);
+    } else if !auto {
+        s.picks.insert(tool, slot);
+    }
     h.respond_info(&format!("IFS: T{tool} -> slot {slot}"), true);
     Ok(())
 }
@@ -1158,6 +1187,29 @@ mod mapping_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Auto-refill moves the running print's pick, a smaller unit drops
+    // picks past its slots and tools; an empty IFS keeps the picks
+    #[test]
+    #[optimize(size)]
+    fn picks_follow_a_refill_and_the_channel_count() {
+        let (mut h, dir) = test_host("picks");
+        h.ifs_set_channel_count(8);
+        let s = ifs(&mut h);
+        s.print_picks = [(0, 2), (1, 7), (6, 3)].into();
+        s.picks = [(2, 5), (3, 1)].into();
+        s.tool_map = vec![2, 7, 3, 4, 5, 6, 3, 2];
+        assert_eq!(refill::refill_map_tools(&mut h, 2, 4), vec![0, 7]);
+        assert_eq!(ifs(&mut h).print_picks, [(0, 4), (1, 7), (6, 3)].into());
+        h.ifs_set_channel_count(4);
+        let s = ifs(&mut h);
+        assert_eq!((s.print_picks.clone(), s.picks.clone()), ([(0, 4)].into(), [(3, 1)].into()));
+        s.picks.clear();
+        s.tool_map = vec![1, 2, 3, 4];
+        assert!(h.ifs_map_loaded().is_empty());
+        assert_eq!(ifs(&mut h).tool_map, vec![4, 2, 3, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[optimize(size)]
     fn no_loaded_slots_does_not_change_the_map() {
@@ -1197,6 +1249,8 @@ fn cmd_map_mode(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
         h.ifs_save_variable("ifs_map_mode", &PyVal::Str(mode.clone()))?;
         if mode == "fixed" {
             let s = ifs(h);
+            s.picks.clear();
+            s.print_picks.clear();
             s.tool_map = s.channels().collect();
         } else if h.ifs_map_loaded().is_empty() {
             h.respond_info("IFS: no slot has filament; the map is applied at the next print", true);
@@ -1260,6 +1314,56 @@ fn cmd_tune_reset(h: &mut Host) -> CResult {
     for var in TUNE_VARS.iter().copied().chain(dists.iter().map(String::as_str)) {
         h.ifs_save_variable(var, &PyVal::None)?;
     }
-    h.respond_info("IFS: tuning reset, swaps use the [ifs] values", true);
+    let own = if ifs(h).set_speed.iter().any(Option::is_some) { " and the speeds you set (IFS_SPEED)" } else { "" };
+    h.respond_info(&format!("IFS: tuning reset, swaps use the [ifs] values{own}"), true);
+    Ok(())
+}
+
+// IFS.cmd_IFS_SPEED: the user's speeds, shown or set: TUBE=, NOZZLE=,
+// UNLOAD= (0 forgets one), RESET=1 all; everything is checked before
+// anything is saved
+#[optimize(size)]
+fn cmd_speed(h: &mut Host, gcmd: &mut GCodeCommand) -> CResult {
+    let other = gcmd.get_command_parameters().iter().map(|p| p.0).find(|p| *p != "RESET" && !SPEED_LIMITS.iter().any(|l| l.1 == *p));
+    if let Some(other) = other {
+        return Err(cerr(format!(
+            "IFS_SPEED: {other}= isn't a speed: TUBE= (through the tube), NOZZLE= (into the nozzle), UNLOAD= (out of the toolhead)"
+        )));
+    }
+    // In the order Python's dict has: RESET's first, then the others
+    let mut new: Vec<(Part, Option<f64>)> = Vec::new();
+    if gcmd.get_int("RESET", Some(Some(0)), Check::NONE)?.unwrap() != 0 {
+        let s = ifs(h);
+        new.extend(SPEED_LIMITS.iter().filter(|l| s.set_speed[l.0 as usize].is_some()).map(|l| (l.0, None)));
+    }
+    for (part, name, _, low, high) in SPEED_LIMITS {
+        let Some(value) = gcmd.get_float(name, Some(None), Check::NONE)? else { continue };
+        if value != 0. && !(low <= value && value <= high) {
+            return Err(cerr(format!(
+                "IFS_SPEED: {name} must be {} to {} mm/min, or 0 to forget it; nothing changed",
+                kiln_py::fmt_f(low, 0),
+                kiln_py::fmt_f(high, 0)
+            )));
+        }
+        let value = Some(kiln_py::round_ndigits(value, 1)).filter(|v| *v != 0.);
+        match new.iter_mut().find(|n| n.0 == part) {
+            Some(n) => n.1 = value,
+            None => new.push((part, value)),
+        }
+    }
+    for (part, value) in new {
+        ifs(h).set_speed[part as usize] = value;
+        h.ifs_save_variable(SPEED_LIMITS[part as usize].2, &value.map_or(PyVal::None, PyVal::Float))?;
+    }
+    let s = ifs(h);
+    let ((t, ts), (n, ns), (u, us)) = (s.load_speed(), s.push_speed(), s.unload_speed());
+    let f = |v: f64| kiln_py::fmt_f(v, 0);
+    let msg = format!(
+        "IFS speeds: TUBE {} mm/min through the tube ({ts}), NOZZLE {} into the nozzle ({ns}), UNLOAD {} out of the toolhead ({us})",
+        f(t),
+        f(n),
+        f(u)
+    );
+    h.respond_info(&msg, true);
     Ok(())
 }
